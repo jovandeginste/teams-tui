@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"maps"
 	"os"
@@ -948,7 +949,19 @@ func upsertAuthor(tx *gorm.DB, id string, name *string) error {
 				WHEN authors.name LIKE '% %' AND excluded.name NOT LIKE '% %' THEN authors.name
 				ELSE excluded.name
 			END
-	`, id, name).Error
+	`, id, normalizedAuthorName(name)).Error
+}
+
+// normalizedAuthorName decodes HTML entities that Teams returns in some author
+// names, so the archive does not show names like `Nick &apos;s Heeren`.
+func normalizedAuthorName(name *string) *string {
+	if name == nil {
+		return nil
+	}
+
+	cleaned := strings.TrimSpace(html.UnescapeString(*name))
+
+	return &cleaned
 }
 
 func upsertMessage(tx *gorm.DB, rec RecordPayload) error {

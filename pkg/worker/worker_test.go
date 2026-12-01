@@ -158,3 +158,19 @@ func sampleFlushPayload() RequestMessage {
 		}},
 	}
 }
+
+func TestUpsertAuthorDecodesHTMLEntities(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "teams.db")
+
+	w, err := New(context.Background(), dbPath, nil)
+	require.NoError(t, err)
+
+	name := "Nick &apos;s Heeren &amp; co"
+
+	require.NoError(t, upsertAuthor(w.db, "8:orgid:nick", &name))
+
+	var got string
+
+	require.NoError(t, w.db.Raw("SELECT name FROM authors WHERE id = ?", "8:orgid:nick").Scan(&got).Error)
+	require.Equal(t, "Nick 's Heeren & co", got)
+}

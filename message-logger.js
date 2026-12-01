@@ -1531,6 +1531,7 @@ function syncPane(pane) {
         const prevId = domAuthor.name ? null : prev?.id;
         authorName =
           domAuthor.name ||
+          (domAuthor.id ? selectAuthorName.get(domAuthor.id)?.name : null) ||
           (channelType === "direct chat" ? channelName : null) ||
           prev?.name;
         authorId =
@@ -2536,6 +2537,7 @@ async function syncSingleConversation(
         authorName =
           m.imdisplayname?.trim() ||
           (direction === "sent" ? me.name : null) ||
+          (fromId ? selectAuthorName.get(fromId)?.name : null) ||
           (direction === "received" && channelType === "direct chat"
             ? channelName
             : null) ||
