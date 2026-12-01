@@ -1498,12 +1498,14 @@ function syncPane(pane) {
     if (id > newestDomMid) newestDomMid = id;
     const threadId = getThreadId(msg);
     const threadKey = threadId ?? "main";
+    const fiberMsg = getFiberMessage(msg);
+    const fiberAuthorId = normalizeAuthorId(
+      fiberMsg?.from || fiberMsg?.fromUser?.id
+    );
 
     let direction = "received";
     if (isEventMessage(msg, mid)) {
       direction = "event";
-    } else if (document.getElementById(`read-status-icon-${mid}`)) {
-      direction = "sent";
     }
 
     let authorId = null;
@@ -1512,18 +1514,28 @@ function syncPane(pane) {
       const domAuthor = getDomAuthorInfo(msg, mid);
       const prev = lastAuthorByThread.get(threadKey);
 
+      // The read-status icon is not rendered for every message that was sent by
+      // the current user (for example messages sent from another client). The
+      // message's own author is authoritative when it is known.
+      if (
+        document.getElementById(`read-status-icon-${mid}`) ||
+        (fiberAuthorId && me.id && fiberAuthorId === me.id)
+      ) {
+        direction = "sent";
+      }
+
       if (direction === "sent") {
         authorId = domAuthor.id || me.id || prev?.id || "me";
         authorName = domAuthor.name || me.name || prev?.name || "me";
       } else {
+        const prevId = domAuthor.name ? null : prev?.id;
         authorName =
           domAuthor.name ||
-          prev?.name ||
-          (channelType === "direct chat" ? channelName : null);
+          (channelType === "direct chat" ? channelName : null) ||
+          prev?.name;
         authorId =
           domAuthor.id ||
-          (!domAuthor.name && prev?.id ? prev.id : null) ||
-          (channelType === "direct chat" ? peerId : null) ||
+          (channelType === "direct chat" ? peerId : prevId) ||
           authorName;
       }
 
@@ -1534,7 +1546,6 @@ function syncPane(pane) {
 
     const contentEl = getContentEl(mid);
     const subject = getSubjectText(msg, mid);
-    const fiberMsg = getFiberMessage(msg);
     let body = extractDomTextWithEmojis(contentEl);
     if (direction === "event" || /^(?:callStarted|callEnded)\b/.test(body)) {
       if (!subject) {
@@ -2525,17 +2536,17 @@ async function syncSingleConversation(
         authorName =
           m.imdisplayname?.trim() ||
           (direction === "sent" ? me.name : null) ||
-          lastAuthor?.name ||
           (direction === "received" && channelType === "direct chat"
             ? channelName
-            : null);
+            : null) ||
+          lastAuthor?.name;
         authorId =
           fromId ||
           (direction === "sent" ? me.id : null) ||
-          lastAuthor?.id ||
           (direction === "received" && channelType === "direct chat"
             ? peerId
             : null) ||
+          lastAuthor?.id ||
           authorName;
         if (authorId || authorName) {
           lastAuthor = { id: authorId, name: authorName };
