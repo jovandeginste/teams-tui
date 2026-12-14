@@ -40,94 +40,6 @@ const (
 	msgKeyType          = "type"
 )
 
-const schemaSQL = `
-PRAGMA busy_timeout = 5000;
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-CREATE TABLE IF NOT EXISTS profiles (
-	email TEXT PRIMARY KEY,
-	last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS authors (
-	id TEXT PRIMARY KEY,
-	name TEXT,
-	profile_email TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS channels (
-	id TEXT PRIMARY KEY,
-	name TEXT,
-	team_name TEXT,
-	type TEXT,
-	last_sync TIMESTAMP,
-	profile_email TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS message_reactions (
-	message_id INTEGER,
-	key TEXT,
-	emoji TEXT,
-	count INTEGER,
-	profile_email TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (message_id, key)
-);
-CREATE TABLE IF NOT EXISTS message_mentions (
-	message_id INTEGER,
-	author_id TEXT,
-	profile_email TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (message_id, author_id),
-	FOREIGN KEY (message_id) REFERENCES messages(id),
-	FOREIGN KEY (author_id) REFERENCES authors(id)
-);
-CREATE TABLE IF NOT EXISTS message_attachments (
-	message_id INTEGER,
-	filename TEXT,
-	checksum TEXT,
-	extension TEXT,
-	size INTEGER,
-	profile_email TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (message_id, checksum),
-	FOREIGN KEY (message_id) REFERENCES messages(id)
-);
-CREATE TABLE IF NOT EXISTS messages (
-	id INTEGER PRIMARY KEY,
-	thread_id INTEGER,
-	channel_id TEXT,
-	direction TEXT,
-	author_id TEXT,
-	content TEXT,
-	reactions TEXT,
-	timestamp TIMESTAMP,
-	recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-	profile_email TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_messages_channel_timestamp ON messages(channel_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id);
-CREATE INDEX IF NOT EXISTS idx_messages_author_id ON messages(author_id);
-CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
-CREATE INDEX IF NOT EXISTS idx_message_mentions_author_id ON message_mentions(author_id);
-CREATE INDEX IF NOT EXISTS idx_message_attachments_checksum ON message_attachments(checksum);
-CREATE INDEX IF NOT EXISTS idx_authors_name ON authors(name);
-CREATE INDEX IF NOT EXISTS idx_channels_name ON channels(name);
-CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id, id DESC);
-`
-
-var profileAlterStatements = []string{
-	"ALTER TABLE authors ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
-	"ALTER TABLE channels ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
-	"ALTER TABLE messages ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
-	"ALTER TABLE message_reactions ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
-	"ALTER TABLE message_mentions ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
-	"ALTER TABLE message_attachments ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
-}
-
-const profileIndexSQL = `
-CREATE INDEX IF NOT EXISTS idx_authors_profile_email ON authors(profile_email);
-CREATE INDEX IF NOT EXISTS idx_channels_profile_email ON channels(profile_email);
-CREATE INDEX IF NOT EXISTS idx_messages_profile_email ON messages(profile_email, id);
-CREATE INDEX IF NOT EXISTS idx_message_reactions_profile_email ON message_reactions(profile_email, message_id);
-CREATE INDEX IF NOT EXISTS idx_message_mentions_profile_email ON message_mentions(profile_email, message_id);
-CREATE INDEX IF NOT EXISTS idx_message_attachments_profile_email ON message_attachments(profile_email, message_id);
-`
-
 type AuthTokens struct {
 	IC3Token         string            `json:"ic3Token"`
 	SpacesToken      string            `json:"spacesToken"`
@@ -302,20 +214,8 @@ func New(ctx context.Context, dbPath string, out io.Writer) (*Worker, error) {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
-	if err := db.Exec(schemaSQL).Error; err != nil {
-		return nil, fmt.Errorf("initialize schema: %w", err)
-	}
-
-	_ = db.Exec("ALTER TABLE channels ADD COLUMN last_sync TIMESTAMP").Error
-	_ = db.Exec("ALTER TABLE channels ADD COLUMN team_name TEXT").Error
-	_ = db.Exec("ALTER TABLE message_attachments ADD COLUMN size INTEGER").Error
-
-	for _, stmt := range profileAlterStatements {
-		_ = db.Exec(stmt).Error
-	}
-
-	if err := db.Exec(profileIndexSQL).Error; err != nil {
-		return nil, fmt.Errorf("initialize profile indexes: %w", err)
+	if err := initializeSchema(db); err != nil {
+		return nil, err
 	}
 
 	w := &Worker{ //nolint:exhaustruct_v5
@@ -350,10 +250,15 @@ func (w *Worker) maxAttSize() int64 {
 }
 
 func (w *Worker) backfillAttachmentSizes() {
-	var rows []InitAttachment
+	var rows []struct {
+		MessageID int64  `gorm:"column:message_id"`
+		Checksum  string `gorm:"column:checksum"`
+		Extension string `gorm:"column:extension"`
+		Profile   string `gorm:"column:profile_email"`
+	}
 
 	if err := w.db.Raw(`
-		SELECT message_id, COALESCE(checksum, '') AS checksum, COALESCE(extension, '') AS extension
+		SELECT message_id, COALESCE(checksum, '') AS checksum, COALESCE(extension, '') AS extension, COALESCE(profile_email, '') AS profile_email
 		FROM message_attachments
 		WHERE COALESCE(size, 0) <= 0
 	`).Scan(&rows).Error; err != nil {
@@ -363,8 +268,8 @@ func (w *Worker) backfillAttachmentSizes() {
 	for _, r := range rows {
 		if size := w.attachmentFileSize(r.Checksum, r.Extension); size > 0 {
 			_ = w.db.Exec(
-				"UPDATE message_attachments SET size = ? WHERE message_id = ? AND checksum = ?",
-				size, r.MessageID, r.Checksum,
+				"UPDATE message_attachments SET size = ? WHERE profile_email = ? AND message_id = ? AND checksum = ?",
+				size, r.Profile, r.MessageID, r.Checksum,
 			).Error
 		}
 	}
@@ -477,7 +382,9 @@ func (w *Worker) handleRequest(ctx context.Context, msg RequestMessage) error {
 	case "request-init":
 		return w.SendInitSnapshot(ctx)
 	case "flush":
-		_ = w.HandleFlush(ctx, msg)
+		if err := w.HandleFlush(ctx, msg); err != nil {
+			fmt.Fprintln(os.Stderr, "DBG flush:", err)
+		}
 	case "drain-attachments":
 		w.drainAttachments()
 	}
@@ -495,7 +402,7 @@ func (w *Worker) SendInitSnapshot(ctx context.Context) error {
 	profile := w.profile
 
 	authors := make([]InitAuthor, 0)
-	if err := w.db.WithContext(ctx).Raw("SELECT id, name FROM authors WHERE profile_email = ?", profile).Scan(&authors).Error; err != nil {
+	if err := w.db.WithContext(ctx).Raw("SELECT id, name FROM authors").Scan(&authors).Error; err != nil {
 		w.dbMu.Unlock()
 
 		return err
@@ -656,7 +563,7 @@ func touchProfile(tx *gorm.DB, profile string) error {
 // profile that syncs after the migration.
 func claimLegacyRows(tx *gorm.DB, profile string) error {
 	for _, table := range []string{
-		"authors", "channels", "messages", "message_reactions", "message_mentions", "message_attachments",
+		"channels", "messages", "message_reactions", "message_mentions", "message_attachments",
 	} {
 		if err := tx.Exec("UPDATE "+table+" SET profile_email = ? WHERE profile_email = ''", profile).Error; err != nil {
 			return err
@@ -672,7 +579,7 @@ func (w *Worker) flushAuthorsAndChannels(tx *gorm.DB, profile string, authors []
 			continue
 		}
 
-		if err := upsertAuthor(tx, profile, a.ID, a.Name); err != nil {
+		if err := upsertAuthor(tx, a.ID, a.Name); err != nil {
 			return err
 		}
 	}
@@ -691,7 +598,7 @@ func (w *Worker) flushAuthorsAndChannels(tx *gorm.DB, profile string, authors []
 }
 
 func (w *Worker) flushRecord(tx *gorm.DB, profile string, rec RecordPayload) ([]AttachmentDescriptor, error) {
-	tasks := w.prepareRecord(tx, profile, &rec)
+	tasks := w.prepareRecord(tx, &rec)
 
 	if rec.ChannelID != nil && *rec.ChannelID != "" {
 		if _, err := upsertChannel(tx, profile, *rec.ChannelID, rec.ChannelName, rec.ChannelType, rec.TeamName); err != nil {
@@ -700,7 +607,7 @@ func (w *Worker) flushRecord(tx *gorm.DB, profile string, rec RecordPayload) ([]
 	}
 
 	if rec.AuthorID != nil && *rec.AuthorID != "" {
-		if err := upsertAuthor(tx, profile, *rec.AuthorID, rec.AuthorName); err != nil {
+		if err := upsertAuthor(tx, *rec.AuthorID, rec.AuthorName); err != nil {
 			return nil, err
 		}
 	}
@@ -727,7 +634,7 @@ func (w *Worker) flushRecord(tx *gorm.DB, profile string, rec RecordPayload) ([]
 	return tasks, nil
 }
 
-func (w *Worker) prepareRecord(tx *gorm.DB, profile string, rec *RecordPayload) []AttachmentDescriptor {
+func (w *Worker) prepareRecord(tx *gorm.DB, rec *RecordPayload) []AttachmentDescriptor {
 	if len(rec.Reactions) == 0 && rec.RawEmotions != nil {
 		rec.Reactions = ExtractChatSvcReactions(rec.RawEmotions)
 	}
@@ -740,17 +647,17 @@ func (w *Worker) prepareRecord(tx *gorm.DB, profile string, rec *RecordPayload) 
 		rec.Mentions = ExtractChatSvcMentions(rec.RawMentions)
 	}
 
-	resolveRecordContent(tx, profile, rec)
+	resolveRecordContent(tx, rec)
 
 	extracted := ExtractChatSvcAttachments(rec.RawContent, rec.RawFiles)
 
 	return mergeAttachmentDescriptors(append(extracted, rec.AttachmentTasks...))
 }
 
-func resolveRecordContent(tx *gorm.DB, profile string, rec *RecordPayload) {
+func resolveRecordContent(tx *gorm.DB, rec *RecordPayload) {
 	if rec.Content != "" {
 		if rec.Direction == directionEvent {
-			rec.Content = FormatEventContent(tx, profile, rec.Content, rec.MessageType)
+			rec.Content = FormatEventContent(tx, rec.Content, rec.MessageType)
 		}
 
 		return
@@ -765,7 +672,7 @@ func resolveRecordContent(tx *gorm.DB, profile string, rec *RecordPayload) {
 	var body string
 
 	if !isRichOrText || rec.Direction == directionEvent {
-		body = FormatEventContent(tx, profile, rec.RawContent, rec.MessageType)
+		body = FormatEventContent(tx, rec.RawContent, rec.MessageType)
 	} else {
 		body = HTMLToText(rec.RawContent)
 	}
@@ -1039,9 +946,9 @@ func (w *Worker) writeJSON(v any) error {
 	return err
 }
 
-func upsertAuthor(tx *gorm.DB, profile, id string, name *string) error {
+func upsertAuthor(tx *gorm.DB, id string, name *string) error {
 	return tx.Exec(`
-		INSERT INTO authors (id, name, profile_email) VALUES (?, ?, ?)
+		INSERT INTO authors (id, name) VALUES (?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = CASE
 				WHEN excluded.name IS NULL OR excluded.name = '' OR excluded.name LIKE '8:%' THEN authors.name
@@ -1049,7 +956,7 @@ func upsertAuthor(tx *gorm.DB, profile, id string, name *string) error {
 				WHEN authors.name LIKE '% %' AND excluded.name NOT LIKE '% %' THEN authors.name
 				ELSE excluded.name
 			END
-	`, id, normalizedAuthorName(name), profile).Error
+	`, id, normalizedAuthorName(name)).Error
 }
 
 // normalizedAuthorName decodes HTML entities that Teams returns in some author
@@ -1069,7 +976,7 @@ func upsertMessage(tx *gorm.DB, profile string, rec RecordPayload) error {
 		INSERT INTO messages (
 			id, thread_id, channel_id, direction, author_id, content, reactions, timestamp, profile_email
 		) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'), ?)
-		ON CONFLICT(id) DO UPDATE SET
+		ON CONFLICT(profile_email, id) DO UPDATE SET
 			thread_id = COALESCE(messages.thread_id, excluded.thread_id),
 			channel_id = CASE
 				WHEN excluded.channel_id LIKE '19:%' OR excluded.channel_id = '48:notes' THEN excluded.channel_id
@@ -1102,7 +1009,7 @@ func replaceReactions(tx *gorm.DB, profile string, messageID int64, reactions []
 		err := tx.Exec(`
 			INSERT INTO message_reactions (message_id, key, emoji, count, profile_email)
 			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(message_id, key) DO UPDATE SET
+			ON CONFLICT(profile_email, message_id, key) DO UPDATE SET
 				emoji = COALESCE(excluded.emoji, message_reactions.emoji),
 				count = excluded.count
 		`, messageID, r.Key, r.Emoji, r.Count, profile).Error
@@ -1124,7 +1031,7 @@ func replaceMentions(tx *gorm.DB, profile string, messageID int64, mentions []Me
 			continue
 		}
 
-		if err := upsertAuthor(tx, profile, m.ID, m.Name); err != nil {
+		if err := upsertAuthor(tx, m.ID, m.Name); err != nil {
 			return err
 		}
 
@@ -1160,7 +1067,7 @@ func upsertAttachment(tx *gorm.DB, profile string, messageID int64, filename, ch
 	return tx.Exec(`
 		INSERT INTO message_attachments (message_id, filename, checksum, extension, size, profile_email)
 		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(message_id, checksum) DO UPDATE SET
+		ON CONFLICT(profile_email, message_id, checksum) DO UPDATE SET
 			filename = CASE
 				WHEN excluded.filename IS NOT NULL AND excluded.filename != '' AND (message_attachments.filename IS NULL OR message_attachments.filename = '' OR message_attachments.filename LIKE 'image.%')
 				THEN excluded.filename

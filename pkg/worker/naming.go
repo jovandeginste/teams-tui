@@ -51,7 +51,7 @@ func upsertChannel(tx *gorm.DB, profile, channelID string, rawName, channelType,
 
 	err := tx.Exec(`
 		INSERT INTO channels (id, name, team_name, type, profile_email) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
+		ON CONFLICT(profile_email, id) DO UPDATE SET
 			name = COALESCE(excluded.name, channels.name),
 			team_name = COALESCE(excluded.team_name, channels.team_name),
 			type = COALESCE(excluded.type, channels.type)
@@ -156,7 +156,7 @@ func normalizeAuthorID(raw string) string {
 	return id
 }
 
-func resolvePersonName(tx *gorm.DB, profile, rawID, fallback string) string {
+func resolvePersonName(tx *gorm.DB, rawID, fallback string) string {
 	id := normalizeAuthorID(rawID)
 	if id == "" {
 		return fallback
@@ -180,7 +180,7 @@ func resolvePersonName(tx *gorm.DB, profile, rawID, fallback string) string {
 
 	var name string
 
-	if err := tx.Raw("SELECT COALESCE(name, '') FROM authors WHERE id = ? AND profile_email = ?", id, profile).Scan(&name).Error; err == nil && name != "" {
+	if err := tx.Raw("SELECT COALESCE(name, '') FROM authors WHERE id = ?", id).Scan(&name).Error; err == nil && name != "" {
 		return name
 	}
 
@@ -222,7 +222,7 @@ func newParticipantTracker(tx *gorm.DB, profile string, me *UserInfo) *participa
 func (t *participantTracker) add(raw string, force bool) {
 	name := strings.TrimSpace(raw)
 	if strings.HasPrefix(name, "8:") {
-		name = resolvePersonName(t.tx, t.profile, name, "")
+		name = resolvePersonName(t.tx, name, "")
 	}
 
 	if isIgnoredParticipant(name, t.myName) {
@@ -246,7 +246,7 @@ func (t *participantTracker) add(raw string, force bool) {
 func (t *participantTracker) remove(raw string) {
 	name := strings.TrimSpace(raw)
 	if strings.HasPrefix(name, "8:") {
-		name = resolvePersonName(t.tx, t.profile, name, "")
+		name = resolvePersonName(t.tx, name, "")
 	}
 
 	if name == "" {
@@ -294,7 +294,7 @@ func computeGroupChatNameFromDB(tx *gorm.DB, profile, channelID string, me *User
 	err := tx.Raw(`
 		SELECT m.id, COALESCE(m.direction, '') AS direction, COALESCE(m.author_id, '') AS author_id, COALESCE(a.name, '') AS author_name, COALESCE(m.content, '') AS content
 		FROM messages m
-		LEFT JOIN authors a ON a.id = m.author_id AND a.profile_email = m.profile_email
+		LEFT JOIN authors a ON a.id = m.author_id
 		WHERE m.channel_id = ? AND m.profile_email = ?
 		ORDER BY m.id ASC
 	`, channelID, profile).Scan(&rows).Error
@@ -318,7 +318,7 @@ func (t *participantTracker) processRow(r namingMessageRow) {
 		if r.AuthorID != "" && (t.myID == "" || r.AuthorID != t.myID) {
 			author := r.AuthorName
 			if author == "" {
-				author = resolvePersonName(t.tx, t.profile, r.AuthorID, "")
+				author = resolvePersonName(t.tx, r.AuthorID, "")
 			}
 
 			t.add(author, false)
@@ -430,7 +430,7 @@ func selectEventMentions(tx *gorm.DB, profile string, messageID int64, myName st
 	_ = tx.Raw(`
 		SELECT COALESCE(a.name, '')
 		FROM message_mentions mm
-		JOIN authors a ON a.id = mm.author_id AND a.profile_email = mm.profile_email
+		JOIN authors a ON a.id = mm.author_id
 		WHERE mm.message_id = ? AND mm.profile_email = ?
 	`, messageID, profile).Scan(&names).Error
 

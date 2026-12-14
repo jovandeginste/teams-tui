@@ -220,11 +220,13 @@ func (s *Store) ChannelsFiltered(ctx context.Context, profile, nameQuery, messag
 
 	switch {
 	case messageQuery != "" && profileFilter:
-		q = q.Joins("JOIN messages m ON m.channel_id = c.id AND m.content LIKE ? AND m.profile_email = ?", "%"+messageQuery+"%", profile)
+		q = q.Joins("JOIN messages m ON m.channel_id = c.id AND m.content LIKE ? AND m.profile_email = c.profile_email AND m.profile_email = ?", "%"+messageQuery+"%", profile)
+	case messageQuery != "" && s.hasProfiles:
+		q = q.Joins("JOIN messages m ON m.channel_id = c.id AND m.content LIKE ? AND m.profile_email = c.profile_email", "%"+messageQuery+"%")
 	case messageQuery != "":
 		q = q.Joins("JOIN messages m ON m.channel_id = c.id AND m.content LIKE ?", "%"+messageQuery+"%")
-	case profileFilter:
-		q = q.Joins("LEFT JOIN messages m ON m.channel_id = c.id AND m.profile_email = ?", profile)
+	case s.hasProfiles:
+		q = q.Joins("LEFT JOIN messages m ON m.channel_id = c.id AND m.profile_email = c.profile_email")
 	default:
 		q = q.Joins("LEFT JOIN messages m ON m.channel_id = c.id")
 	}
@@ -266,12 +268,12 @@ func (s *Store) Authors(ctx context.Context, profile ...string) ([]Author, error
 	query := `
 		SELECT a.id, COALESCE(a.name, a.id) AS name, COUNT(m.id) AS messages
 		FROM authors a
-		LEFT JOIN messages m ON m.author_id = a.id AND m.profile_email = a.profile_email
+		LEFT JOIN messages m ON m.author_id = a.id
 	`
 	args := []any{}
 
 	if prof != "" {
-		query += " WHERE a.profile_email = ?"
+		query += " AND m.profile_email = ?"
 
 		args = append(args, prof)
 	}
@@ -375,8 +377,11 @@ func (f StatsFilter) applyChannelFilters(q *gorm.DB) *gorm.DB {
 
 func (s *Store) Messages(ctx context.Context, f Filter) ([]Message, error) {
 	profileSelect := ""
+	channelJoin := "LEFT JOIN channels c ON c.id = m.channel_id"
+
 	if s.hasProfiles {
 		profileSelect = "COALESCE(m.profile_email, '') AS profile_email,"
+		channelJoin = "LEFT JOIN channels c ON c.id = m.channel_id AND c.profile_email = m.profile_email"
 	}
 
 	q := f.apply(s.db.WithContext(ctx).
@@ -393,7 +398,7 @@ func (s *Store) Messages(ctx context.Context, f Filter) ([]Message, error) {
 			COALESCE(m.content, '') AS content,
 			COALESCE(m.reactions, '') AS reactions
 		`).
-		Joins("LEFT JOIN channels c ON c.id = m.channel_id").
+		Joins(channelJoin).
 		Joins("LEFT JOIN authors a ON a.id = m.author_id"), s.hasProfiles)
 
 	var rows []Message
@@ -424,17 +429,28 @@ func (s *Store) populateMentions(ctx context.Context, profile string, rows []Mes
 		ids[i] = rows[i].ID
 	}
 
+	profileCol := "'',"
+	if s.hasProfiles {
+		profileCol = "COALESCE(mm.profile_email, ''),"
+	}
+
 	var mentions []struct {
 		MessageID int64  `gorm:"column:message_id"`
+		Profile   string `gorm:"column:profile_email"`
 		ID        string `gorm:"column:author_id"`
 		Name      string `gorm:"column:author_name"`
 	}
 
+	mentionChannelJoin := "LEFT JOIN channels c ON c.id = mm.author_id"
+	if s.hasProfiles {
+		mentionChannelJoin = "LEFT JOIN channels c ON c.id = mm.author_id AND c.profile_email = mm.profile_email"
+	}
+
 	mq := s.db.WithContext(ctx).
 		Table("message_mentions mm").
-		Select("mm.message_id, COALESCE(mm.author_id, '') AS author_id, COALESCE(a.name, c.name, mm.author_id, '') AS author_name").
+		Select("mm.message_id, "+profileCol+" COALESCE(mm.author_id, '') AS author_id, COALESCE(a.name, c.name, mm.author_id, '') AS author_name").
 		Joins("LEFT JOIN authors a ON a.id = mm.author_id").
-		Joins("LEFT JOIN channels c ON c.id = mm.author_id").
+		Joins(mentionChannelJoin).
 		Where("mm.message_id IN ?", ids)
 
 	if s.hasProfiles && profile != "" {
@@ -446,18 +462,19 @@ func (s *Store) populateMentions(ctx context.Context, profile string, rows []Mes
 		return
 	}
 
-	byMsg := make(map[int64][]Mention, len(mentions))
+	byMsg := make(map[string][]Mention, len(mentions))
 	for _, m := range mentions {
-		byMsg[m.MessageID] = append(byMsg[m.MessageID], Mention{ID: m.ID, Name: m.Name})
+		byMsg[messageKey(m.Profile, m.MessageID)] = append(byMsg[messageKey(m.Profile, m.MessageID)], Mention{ID: m.ID, Name: m.Name})
 	}
 
 	for i := range rows {
-		rows[i].Mentions = byMsg[rows[i].ID]
+		rows[i].Mentions = byMsg[messageKey(rows[i].Profile, rows[i].ID)]
 	}
 }
 
 type attachmentRow struct {
 	MessageID int64  `gorm:"column:message_id"`
+	Profile   string `gorm:"column:profile_email"`
 	Filename  string `gorm:"column:filename"`
 	Checksum  string `gorm:"column:checksum"`
 	Extension string `gorm:"column:extension"`
@@ -466,6 +483,10 @@ type attachmentRow struct {
 
 func (s *Store) queryAttachmentRows(ctx context.Context, profile string, ids []int64, withSize bool) ([]attachmentRow, error) {
 	cols := "ma.message_id, COALESCE(ma.filename, '') AS filename, COALESCE(ma.checksum, '') AS checksum, COALESCE(ma.extension, '') AS extension"
+	if s.hasProfiles {
+		cols += ", COALESCE(ma.profile_email, '') AS profile_email"
+	}
+
 	if withSize {
 		cols += ", COALESCE(ma.size, 0) AS size"
 	}
@@ -505,7 +526,7 @@ func (s *Store) populateAttachments(ctx context.Context, profile string, rows []
 		return
 	}
 
-	byMsg := make(map[int64][]Attachment, len(attachments))
+	byMsg := make(map[string][]Attachment, len(attachments))
 	for _, a := range attachments {
 		att := Attachment{
 			Filename:  a.Filename,
@@ -519,12 +540,17 @@ func (s *Store) populateAttachments(ctx context.Context, profile string, rows []
 			}
 		}
 
-		byMsg[a.MessageID] = append(byMsg[a.MessageID], att)
+		key := messageKey(a.Profile, a.MessageID)
+		byMsg[key] = append(byMsg[key], att)
 	}
 
 	for i := range rows {
-		rows[i].Attachments = byMsg[rows[i].ID]
+		rows[i].Attachments = byMsg[messageKey(rows[i].Profile, rows[i].ID)]
 	}
+}
+
+func messageKey(profile string, id int64) string {
+	return profile + ":" + strconv.FormatInt(id, 10)
 }
 
 func (f Filter) apply(q *gorm.DB, hasProfiles bool) *gorm.DB {

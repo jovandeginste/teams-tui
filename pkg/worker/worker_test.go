@@ -19,6 +19,8 @@ import (
 const (
 	testFlushType   = "flush"
 	testReceivedDir = "received"
+	testProfileKU   = "jo.vandeginste@kuleuven.be"
+	testProfileHoc  = "jo@hockeyrotselaar.be"
 )
 
 func TestWorkerRunAndFlush(t *testing.T) {
@@ -174,7 +176,7 @@ func TestUpsertAuthorDecodesHTMLEntities(t *testing.T) {
 
 	name := "Nick &apos;s Heeren &amp; co"
 
-	require.NoError(t, upsertAuthor(w.db, "", "8:orgid:nick", &name))
+	require.NoError(t, upsertAuthor(w.db, "8:orgid:nick", &name))
 
 	var got string
 
@@ -190,8 +192,8 @@ func TestWorkerProfilesAreSeparated(t *testing.T) {
 	w, err := New(context.Background(), dbPath, nil)
 	require.NoError(t, err)
 
-	profileA := "jo.vandeginste@kuleuven.be"
-	profileB := "jo@hockeyrotselaar.be"
+	profileA := testProfileKU
+	profileB := testProfileHoc
 
 	chanA, chanB := "19:chan-a@thread.tacv2", "19:chan-b@thread.tacv2"
 	chanNameA, chanNameB := "KU Leuven", "Hockey"
@@ -284,7 +286,7 @@ func TestWorkerClaimsLegacyRows(t *testing.T) {
 	w, err := New(context.Background(), dbPath, nil)
 	require.NoError(t, err)
 
-	profile := "jo.vandeginste@kuleuven.be"
+	profile := testProfileKU
 	require.NoError(t, w.HandleFlush(context.Background(), RequestMessage{ //nolint:exhaustruct_v5
 		Type: testFlushType, Profile: profile,
 	}))
@@ -296,4 +298,76 @@ func TestWorkerClaimsLegacyRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	require.Equal(t, "old message", msgs[0].Content)
+}
+
+//nolint:funlen
+func TestWorkerSameChannelAcrossProfiles(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "teams.db")
+
+	w, err := New(context.Background(), dbPath, nil)
+	require.NoError(t, err)
+
+	profileA := testProfileKU
+	profileB := testProfileHoc
+	notesID := "48:notes"
+	notesName := "Jo Vandeginste"
+	chatType := "direct chat"
+	authorA := "8:orgid:09fc2ad1-8b48-4f1a-8d4f-d824bbac85cc"
+	authorB := "8:orgid:8992a36c-472a-4ff6-a5a4-8f97504a38c4"
+
+	for _, item := range []struct {
+		profile string
+		id      int64
+		author  string
+		content string
+	}{
+		{profileA, 1700000000000, authorA, "ku leuven note"},
+		{profileB, 1700000060000, authorB, "hockey note"},
+	} {
+		channelID, name, ctype := notesID, notesName, chatType
+		authorID, authorName, content := item.author, "Jo Vandeginste", item.content
+		profile := item.profile
+
+		require.NoError(t, w.HandleFlush(context.Background(), RequestMessage{ //nolint:exhaustruct_v5
+			Type:    "flush",
+			Profile: profile,
+			Channels: []ChannelPayload{
+				{ID: channelID, Name: &name, Type: &ctype, TeamName: nil},
+			},
+			Records: []RecordPayload{{ //nolint:exhaustruct_v5
+				ID:          item.id,
+				ChannelID:   &channelID,
+				ChannelType: &ctype,
+				Direction:   "sent",
+				AuthorID:    &authorID,
+				AuthorName:  &authorName,
+				Content:     content,
+			}},
+		}))
+	}
+
+	store, err := archive.Open(dbPath)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	channelsA, err := store.ChannelsFiltered(ctx, profileA, "", "")
+	require.NoError(t, err)
+	require.Len(t, channelsA, 1)
+	require.Equal(t, int64(1), channelsA[0].Messages)
+
+	channelsB, err := store.ChannelsFiltered(ctx, profileB, "", "")
+	require.NoError(t, err)
+	require.Len(t, channelsB, 1)
+	require.Equal(t, int64(1), channelsB[0].Messages)
+
+	msgsA, err := store.Messages(ctx, archive.Filter{Profile: profileA, Limit: 10}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+	require.Len(t, msgsA, 1)
+	require.Equal(t, "ku leuven note", msgsA[0].Content)
+
+	msgsB, err := store.Messages(ctx, archive.Filter{Profile: profileB, Limit: 10}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+	require.Len(t, msgsB, 1)
+	require.Equal(t, "hockey note", msgsB[0].Content)
 }

@@ -12,6 +12,8 @@ Microsoft Teams history is slow to search and browse inside the Electron client.
   - Captures live messages, reactions, mentions, attachments, and call/membership events from the Teams DOM and WebSocket/fetch traffic.
   - Archives images and file attachments by SHA-256 checksum under `~/.local/share/teams-archive/attachments/ab/cd/ef/<checksum>.<ext>` and links them in the `message_attachments` table (`message_id`, `filename`, `checksum`, `extension`).
   - Detects the active Teams account's e-mail address (from the Teams auth user, with a Microsoft Graph `/me` fallback) and tags every record with that profile.
+  - Keys channels, messages, reactions, mentions and attachments by `(profile_email, …)`, so fixed IDs like `48:notes` and meeting chats shared by several accounts cannot collide; authors are keyed globally by their Teams GUID.
+  - Migrates older archives in place into the profile-aware schema.
   - Runs SQLite writes in a dedicated Node worker process (`--db-worker`) in WAL mode so the Teams UI never blocks.
   - Adds an **Archive Sync** application menu (`Sync Current Channel`, `Re-sync`, `Full Sync`, `Pause / Resume`, `Cancel`) and a right-click `Sync channel archive` context menu item inside `teams-for-linux`.
 - **IRC-style TUI (`teams-tui`)**:
