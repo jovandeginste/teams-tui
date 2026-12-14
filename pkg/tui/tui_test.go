@@ -433,3 +433,53 @@ func TestMouseTextSelection(t *testing.T) {
 
 	require.Contains(t, copied, "selectable text here")
 }
+
+func TestProfileSwitching(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "teams.db")
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+
+	require.NoError(t, db.Exec(`
+		CREATE TABLE profiles (email TEXT PRIMARY KEY, last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+		CREATE TABLE authors (id TEXT PRIMARY KEY, name TEXT, profile_email TEXT NOT NULL DEFAULT '');
+		CREATE TABLE channels (id TEXT PRIMARY KEY, name TEXT, team_name TEXT, type TEXT, last_sync TIMESTAMP, profile_email TEXT NOT NULL DEFAULT '');
+		CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id INTEGER, channel_id TEXT, direction TEXT, author_id TEXT, content TEXT, reactions TEXT, timestamp TIMESTAMP, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, profile_email TEXT NOT NULL DEFAULT '');
+		INSERT INTO profiles (email, last_seen) VALUES
+			('jo.vandeginste@kuleuven.be', '2026-12-14 10:00:00'),
+			('jo@hockeyrotselaar.be', '2026-12-13 10:00:00');
+		INSERT INTO authors (id, name, profile_email) VALUES
+			('8:orgid:1', 'Alice', 'jo.vandeginste@kuleuven.be'),
+			('8:orgid:2', 'Bob', 'jo@hockeyrotselaar.be');
+		INSERT INTO channels (id, name, team_name, type, profile_email) VALUES
+			('c1', 'KU Leuven General', 'KU Leuven', 'channel', 'jo.vandeginste@kuleuven.be'),
+			('c2', 'Hockey Chat', 'Hockey', 'channel', 'jo@hockeyrotselaar.be');
+		INSERT INTO messages (id, channel_id, direction, author_id, content, profile_email) VALUES
+			(1700000000000, 'c1', 'received', '8:orgid:1', 'message from ku leuven', 'jo.vandeginste@kuleuven.be'),
+			(1700000060000, 'c2', 'received', '8:orgid:2', 'message from hockey', 'jo@hockeyrotselaar.be');
+	`).Error)
+
+	store, err := archive.Open(path)
+	require.NoError(t, err)
+
+	m := New(store)
+	require.Equal(t, "jo.vandeginste@kuleuven.be", m.profile)
+	require.Len(t, m.profiles, 2)
+	require.Len(t, m.channels, 1)
+	require.Equal(t, "KU Leuven › KU Leuven General", m.channels[0].Name)
+	require.Contains(t, m.View(), "message from ku leuven")
+	require.NotContains(t, m.View(), "message from hockey")
+
+	m.handleKey("p")
+	require.Equal(t, "jo@hockeyrotselaar.be", m.profile)
+	require.Len(t, m.channels, 1)
+	require.Equal(t, "Hockey › Hockey Chat", m.channels[0].Name)
+	require.Contains(t, m.View(), "message from hockey")
+	require.NotContains(t, m.View(), "message from ku leuven")
+
+	m.handleKey("p")
+	require.Equal(t, "jo.vandeginste@kuleuven.be", m.profile)
+
+	m2 := NewWithProfile(store, "", "jo@hockeyrotselaar.be")
+	require.Equal(t, "jo@hockeyrotselaar.be", m2.profile)
+	require.Contains(t, m2.View(), "message from hockey")
+}

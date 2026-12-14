@@ -28,8 +28,13 @@ const (
 )
 
 type Store struct {
-	db  *gorm.DB
-	dir string
+	db          *gorm.DB
+	dir         string
+	hasProfiles bool
+}
+
+type Profile struct {
+	Email string `json:"email" gorm:"column:email"`
 }
 
 type Channel struct {
@@ -47,6 +52,7 @@ type Stats struct {
 }
 
 type StatsFilter struct {
+	Profile string
 	Channel string
 	Types   []string
 	BySent  bool
@@ -95,6 +101,7 @@ func (a Attachment) Path(archiveDir string) string {
 
 type Message struct {
 	ID          int64        `json:"id" gorm:"column:id"`
+	Profile     string       `json:"profile,omitempty" gorm:"column:profile_email"`
 	ThreadID    *int64       `json:"thread_id,omitempty" gorm:"column:thread_id"`
 	ChannelID   string       `json:"channel_id,omitempty" gorm:"column:channel_id"`
 	ChannelName string       `json:"channel,omitempty" gorm:"column:channel_name"`
@@ -110,6 +117,7 @@ type Message struct {
 }
 
 type Filter struct {
+	Profile   string
 	ChannelID string
 	Channel   string
 	Author    string
@@ -138,7 +146,11 @@ func Open(path string) (*Store, error) {
 		sqlDB.SetMaxIdleConns(0)
 	}
 
-	return &Store{db: db, dir: filepath.Dir(path)}, nil
+	var hasProfiles bool
+
+	_ = db.Raw("SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'profile_email'").Scan(&hasProfiles).Error
+
+	return &Store{db: db, dir: filepath.Dir(path), hasProfiles: hasProfiles}, nil
 }
 
 func (s *Store) Dir() string {
@@ -157,32 +169,68 @@ func (s *Store) AttachmentPath(a Attachment) string {
 	return a.Path(s.dir)
 }
 
-func (s *Store) LastChange(ctx context.Context) (string, error) {
-	var token string
+func (s *Store) Profiles(ctx context.Context) ([]Profile, error) {
+	if !s.hasProfiles {
+		return nil, nil
+	}
+
+	var out []Profile
 
 	err := s.db.WithContext(ctx).Raw(`
-		SELECT COALESCE(MAX(last_sync), '') || ':' || COUNT(*) || ':' || COALESCE(SUM(unixepoch(last_sync)), 0) || ':' || COALESCE((SELECT MAX(id) || ':' || COALESCE(MAX(recorded_at), '') FROM messages), '0:')
-		FROM channels
-	`).Scan(&token).Error
+		SELECT email FROM profiles ORDER BY last_seen DESC, email ASC
+	`).Scan(&out).Error
+
+	return out, err
+}
+
+func (s *Store) LastChange(ctx context.Context, profile string) (string, error) {
+	var token string
+
+	msgWhere, chWhere := "", ""
+	args := make([]any, 0, 2)
+
+	if s.hasProfiles && profile != "" {
+		msgWhere = " WHERE profile_email = ?"
+		chWhere = " WHERE profile_email = ?"
+
+		args = append(args, profile, profile)
+	}
+
+	query := `
+		SELECT COALESCE(MAX(last_sync), '') || ':' || COUNT(*) || ':' || COALESCE(SUM(unixepoch(last_sync)), 0) || ':' || COALESCE((SELECT MAX(id) || ':' || COALESCE(MAX(recorded_at), '') FROM messages` + msgWhere + `), '0:')
+		FROM channels` + chWhere
+
+	err := s.db.WithContext(ctx).Raw(query, args...).Scan(&token).Error
 
 	return token, err
 }
 
 func (s *Store) Channels(ctx context.Context) ([]Channel, error) {
-	return s.ChannelsFiltered(ctx, "", "")
+	return s.ChannelsFiltered(ctx, "", "", "")
 }
 
-func (s *Store) ChannelsFiltered(ctx context.Context, nameQuery, messageQuery string) ([]Channel, error) {
+func (s *Store) ChannelsFiltered(ctx context.Context, profile, nameQuery, messageQuery string) ([]Channel, error) {
 	var out []Channel
 
 	q := s.db.WithContext(ctx).
 		Table("channels c").
 		Select("c.id, " + channelNameExpr + " AS name, COALESCE(c.type, '') AS type, COUNT(m.id) AS messages")
 
-	if messageQuery != "" {
+	profileFilter := s.hasProfiles && profile != ""
+
+	switch {
+	case messageQuery != "" && profileFilter:
+		q = q.Joins("JOIN messages m ON m.channel_id = c.id AND m.content LIKE ? AND m.profile_email = ?", "%"+messageQuery+"%", profile)
+	case messageQuery != "":
 		q = q.Joins("JOIN messages m ON m.channel_id = c.id AND m.content LIKE ?", "%"+messageQuery+"%")
-	} else {
+	case profileFilter:
+		q = q.Joins("LEFT JOIN messages m ON m.channel_id = c.id AND m.profile_email = ?", profile)
+	default:
 		q = q.Joins("LEFT JOIN messages m ON m.channel_id = c.id")
+	}
+
+	if profileFilter {
+		q = q.Where("c.profile_email = ?", profile)
 	}
 
 	if nameQuery != "" {
@@ -195,16 +243,42 @@ func (s *Store) ChannelsFiltered(ctx context.Context, nameQuery, messageQuery st
 	return out, err
 }
 
-func (s *Store) Authors(ctx context.Context) ([]Author, error) {
+func (s *Store) Authors(ctx context.Context, profile ...string) ([]Author, error) {
 	var out []Author
 
-	err := s.db.WithContext(ctx).Raw(`
+	prof := ""
+	if len(profile) > 0 {
+		prof = profile[0]
+	}
+
+	if !s.hasProfiles {
+		err := s.db.WithContext(ctx).Raw(`
+			SELECT a.id, COALESCE(a.name, a.id) AS name, COUNT(m.id) AS messages
+			FROM authors a
+			LEFT JOIN messages m ON m.author_id = a.id
+			GROUP BY a.id
+			ORDER BY messages DESC, name ASC
+		`).Scan(&out).Error
+
+		return out, err
+	}
+
+	query := `
 		SELECT a.id, COALESCE(a.name, a.id) AS name, COUNT(m.id) AS messages
 		FROM authors a
-		LEFT JOIN messages m ON m.author_id = a.id
-		GROUP BY a.id
-		ORDER BY messages DESC, name ASC
-	`).Scan(&out).Error
+		LEFT JOIN messages m ON m.author_id = a.id AND m.profile_email = a.profile_email
+	`
+	args := []any{}
+
+	if prof != "" {
+		query += " WHERE a.profile_email = ?"
+
+		args = append(args, prof)
+	}
+
+	query += " GROUP BY a.id ORDER BY messages DESC, name ASC"
+
+	err := s.db.WithContext(ctx).Raw(query, args...).Scan(&out).Error
 
 	return out, err
 }
@@ -222,6 +296,8 @@ func (s *Store) Stats(ctx context.Context, f StatsFilter) (Stats, error) {
 			COALESCE(SUM(CASE WHEN m.direction = 'sent' THEN 1 ELSE 0 END), 0) AS sent
 		`).
 		Joins("JOIN messages m ON m.channel_id = c.id"))
+
+	tq = f.applyProfileFilters(tq, s.hasProfiles)
 
 	if err := tq.Scan(&totals).Error; err != nil {
 		return Stats{}, err
@@ -253,6 +329,7 @@ func (s *Store) topChannels(ctx context.Context, f StatsFilter) ([]Channel, erro
 		`).
 		Joins("JOIN messages m ON m.channel_id = c.id")).
 		Group("c.id")
+	q = f.applyProfileFilters(q, s.hasProfiles)
 
 	if f.BySent {
 		q = q.Having("sent > 0").Order("sent DESC, messages DESC, name ASC")
@@ -267,6 +344,14 @@ func (s *Store) topChannels(ctx context.Context, f StatsFilter) ([]Channel, erro
 	err := q.Scan(&out).Error
 
 	return out, err
+}
+
+func (f StatsFilter) applyProfileFilters(q *gorm.DB, hasProfiles bool) *gorm.DB {
+	if hasProfiles && f.Profile != "" {
+		q = q.Where("c.profile_email = ? AND m.profile_email = ?", f.Profile, f.Profile)
+	}
+
+	return q
 }
 
 func (f StatsFilter) applyChannelFilters(q *gorm.DB) *gorm.DB {
@@ -289,10 +374,16 @@ func (f StatsFilter) applyChannelFilters(q *gorm.DB) *gorm.DB {
 }
 
 func (s *Store) Messages(ctx context.Context, f Filter) ([]Message, error) {
+	profileSelect := ""
+	if s.hasProfiles {
+		profileSelect = "COALESCE(m.profile_email, '') AS profile_email,"
+	}
+
 	q := f.apply(s.db.WithContext(ctx).
 		Table("messages m").
 		Select(`
 			m.id, m.thread_id,
+			`+profileSelect+`
 			COALESCE(m.channel_id, '') AS channel_id,
 			CASE WHEN COALESCE(c.team_name, '') != '' THEN c.team_name || ' › ' || COALESCE(c.name, m.channel_id, '') ELSE COALESCE(c.name, m.channel_id, '') END AS channel_name,
 			COALESCE(c.type, '') AS channel_type,
@@ -303,7 +394,7 @@ func (s *Store) Messages(ctx context.Context, f Filter) ([]Message, error) {
 			COALESCE(m.reactions, '') AS reactions
 		`).
 		Joins("LEFT JOIN channels c ON c.id = m.channel_id").
-		Joins("LEFT JOIN authors a ON a.id = m.author_id"))
+		Joins("LEFT JOIN authors a ON a.id = m.author_id"), s.hasProfiles)
 
 	var rows []Message
 
@@ -317,13 +408,13 @@ func (s *Store) Messages(ctx context.Context, f Filter) ([]Message, error) {
 		rows[i].Timestamp = time.UnixMilli(rows[i].ID).Local()
 	}
 
-	s.populateMentions(ctx, rows)
-	s.populateAttachments(ctx, rows)
+	s.populateMentions(ctx, f.Profile, rows)
+	s.populateAttachments(ctx, f.Profile, rows)
 
 	return rows, nil
 }
 
-func (s *Store) populateMentions(ctx context.Context, rows []Message) {
+func (s *Store) populateMentions(ctx context.Context, profile string, rows []Message) {
 	if len(rows) == 0 {
 		return
 	}
@@ -339,14 +430,18 @@ func (s *Store) populateMentions(ctx context.Context, rows []Message) {
 		Name      string `gorm:"column:author_name"`
 	}
 
-	err := s.db.WithContext(ctx).
+	mq := s.db.WithContext(ctx).
 		Table("message_mentions mm").
 		Select("mm.message_id, COALESCE(mm.author_id, '') AS author_id, COALESCE(a.name, c.name, mm.author_id, '') AS author_name").
 		Joins("LEFT JOIN authors a ON a.id = mm.author_id").
 		Joins("LEFT JOIN channels c ON c.id = mm.author_id").
-		Where("mm.message_id IN ?", ids).
-		Order("mm.rowid ASC").
-		Scan(&mentions).Error
+		Where("mm.message_id IN ?", ids)
+
+	if s.hasProfiles && profile != "" {
+		mq = mq.Where("mm.profile_email = ?", profile)
+	}
+
+	err := mq.Order("mm.rowid ASC").Scan(&mentions).Error
 	if err != nil || len(mentions) == 0 {
 		return
 	}
@@ -361,7 +456,37 @@ func (s *Store) populateMentions(ctx context.Context, rows []Message) {
 	}
 }
 
-func (s *Store) populateAttachments(ctx context.Context, rows []Message) {
+type attachmentRow struct {
+	MessageID int64  `gorm:"column:message_id"`
+	Filename  string `gorm:"column:filename"`
+	Checksum  string `gorm:"column:checksum"`
+	Extension string `gorm:"column:extension"`
+	Size      int64  `gorm:"column:size"`
+}
+
+func (s *Store) queryAttachmentRows(ctx context.Context, profile string, ids []int64, withSize bool) ([]attachmentRow, error) {
+	cols := "ma.message_id, COALESCE(ma.filename, '') AS filename, COALESCE(ma.checksum, '') AS checksum, COALESCE(ma.extension, '') AS extension"
+	if withSize {
+		cols += ", COALESCE(ma.size, 0) AS size"
+	}
+
+	q := s.db.WithContext(ctx).
+		Table("message_attachments ma").
+		Select(cols).
+		Where("ma.message_id IN ?", ids)
+
+	if s.hasProfiles && profile != "" {
+		q = q.Where("ma.profile_email = ?", profile)
+	}
+
+	var out []attachmentRow
+
+	err := q.Order("ma.rowid ASC").Scan(&out).Error
+
+	return out, err
+}
+
+func (s *Store) populateAttachments(ctx context.Context, profile string, rows []Message) {
 	if len(rows) == 0 {
 		return
 	}
@@ -371,27 +496,9 @@ func (s *Store) populateAttachments(ctx context.Context, rows []Message) {
 		ids[i] = rows[i].ID
 	}
 
-	var attachments []struct {
-		MessageID int64  `gorm:"column:message_id"`
-		Filename  string `gorm:"column:filename"`
-		Checksum  string `gorm:"column:checksum"`
-		Extension string `gorm:"column:extension"`
-		Size      int64  `gorm:"column:size"`
-	}
-
-	err := s.db.WithContext(ctx).
-		Table("message_attachments ma").
-		Select("ma.message_id, COALESCE(ma.filename, '') AS filename, COALESCE(ma.checksum, '') AS checksum, COALESCE(ma.extension, '') AS extension, COALESCE(ma.size, 0) AS size").
-		Where("ma.message_id IN ?", ids).
-		Order("ma.rowid ASC").
-		Scan(&attachments).Error
+	attachments, err := s.queryAttachmentRows(ctx, profile, ids, true)
 	if err != nil {
-		err = s.db.WithContext(ctx).
-			Table("message_attachments ma").
-			Select("ma.message_id, COALESCE(ma.filename, '') AS filename, COALESCE(ma.checksum, '') AS checksum, COALESCE(ma.extension, '') AS extension").
-			Where("ma.message_id IN ?", ids).
-			Order("ma.rowid ASC").
-			Scan(&attachments).Error
+		attachments, err = s.queryAttachmentRows(ctx, profile, ids, false)
 	}
 
 	if err != nil || len(attachments) == 0 {
@@ -420,7 +527,11 @@ func (s *Store) populateAttachments(ctx context.Context, rows []Message) {
 	}
 }
 
-func (f Filter) apply(q *gorm.DB) *gorm.DB {
+func (f Filter) apply(q *gorm.DB, hasProfiles bool) *gorm.DB {
+	if hasProfiles && f.Profile != "" {
+		q = q.Where("m.profile_email = ?", f.Profile)
+	}
+
 	if f.ChannelID != "" {
 		q = q.Where("m.channel_id = ?", f.ChannelID)
 	}

@@ -44,27 +44,35 @@ const schemaSQL = `
 PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+CREATE TABLE IF NOT EXISTS profiles (
+	email TEXT PRIMARY KEY,
+	last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS authors (
 	id TEXT PRIMARY KEY,
-	name TEXT
+	name TEXT,
+	profile_email TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS channels (
 	id TEXT PRIMARY KEY,
 	name TEXT,
 	team_name TEXT,
 	type TEXT,
-	last_sync TIMESTAMP
+	last_sync TIMESTAMP,
+	profile_email TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS message_reactions (
 	message_id INTEGER,
 	key TEXT,
 	emoji TEXT,
 	count INTEGER,
+	profile_email TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (message_id, key)
 );
 CREATE TABLE IF NOT EXISTS message_mentions (
 	message_id INTEGER,
 	author_id TEXT,
+	profile_email TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (message_id, author_id),
 	FOREIGN KEY (message_id) REFERENCES messages(id),
 	FOREIGN KEY (author_id) REFERENCES authors(id)
@@ -75,6 +83,7 @@ CREATE TABLE IF NOT EXISTS message_attachments (
 	checksum TEXT,
 	extension TEXT,
 	size INTEGER,
+	profile_email TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (message_id, checksum),
 	FOREIGN KEY (message_id) REFERENCES messages(id)
 );
@@ -87,7 +96,8 @@ CREATE TABLE IF NOT EXISTS messages (
 	content TEXT,
 	reactions TEXT,
 	timestamp TIMESTAMP,
-	recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+	profile_email TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_timestamp ON messages(channel_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id);
@@ -100,6 +110,24 @@ CREATE INDEX IF NOT EXISTS idx_channels_name ON channels(name);
 CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id, id DESC);
 `
 
+var profileAlterStatements = []string{
+	"ALTER TABLE authors ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE channels ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE messages ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE message_reactions ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE message_mentions ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE message_attachments ADD COLUMN profile_email TEXT NOT NULL DEFAULT ''",
+}
+
+const profileIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_authors_profile_email ON authors(profile_email);
+CREATE INDEX IF NOT EXISTS idx_channels_profile_email ON channels(profile_email);
+CREATE INDEX IF NOT EXISTS idx_messages_profile_email ON messages(profile_email, id);
+CREATE INDEX IF NOT EXISTS idx_message_reactions_profile_email ON message_reactions(profile_email, message_id);
+CREATE INDEX IF NOT EXISTS idx_message_mentions_profile_email ON message_mentions(profile_email, message_id);
+CREATE INDEX IF NOT EXISTS idx_message_attachments_profile_email ON message_attachments(profile_email, message_id);
+`
+
 type AuthTokens struct {
 	IC3Token         string            `json:"ic3Token"`
 	SpacesToken      string            `json:"spacesToken"`
@@ -109,11 +137,13 @@ type AuthTokens struct {
 }
 
 type attachmentJob struct {
+	profile   string
 	messageID int64
 	desc      AttachmentDescriptor
 }
 
 type recordAttachmentTasks struct {
+	profile   string
 	messageID int64
 	tasks     []AttachmentDescriptor
 }
@@ -123,6 +153,7 @@ type Worker struct {
 	dir               string
 	out               io.Writer
 	maxAttachmentSize int64
+	profile           string
 	writeMu           sync.Mutex
 	dbMu              sync.Mutex
 	tokensMu          sync.RWMutex
@@ -206,6 +237,7 @@ type GroupNameRequest struct {
 
 type RequestMessage struct {
 	Type              string              `json:"type"`
+	Profile           string              `json:"profile,omitempty"`
 	Tokens            *AuthTokens         `json:"tokens"`
 	Authors           []AuthorPayload     `json:"authors"`
 	Channels          []ChannelPayload    `json:"channels"`
@@ -239,6 +271,7 @@ type InitAttachment struct {
 
 type InitResponse struct {
 	Type              string           `json:"type"`
+	Profile           string           `json:"profile,omitempty"`
 	MaxAttachmentSize int64            `json:"max_attachment_size"`
 	Authors           []InitAuthor     `json:"authors"`
 	Channels          []InitChannel    `json:"channels"`
@@ -252,6 +285,7 @@ type GroupNameUpdate struct {
 
 type GroupNamesResponse struct {
 	Type    string            `json:"type"`
+	Profile string            `json:"profile,omitempty"`
 	Updates []GroupNameUpdate `json:"updates"`
 }
 
@@ -275,6 +309,14 @@ func New(ctx context.Context, dbPath string, out io.Writer) (*Worker, error) {
 	_ = db.Exec("ALTER TABLE channels ADD COLUMN last_sync TIMESTAMP").Error
 	_ = db.Exec("ALTER TABLE channels ADD COLUMN team_name TEXT").Error
 	_ = db.Exec("ALTER TABLE message_attachments ADD COLUMN size INTEGER").Error
+
+	for _, stmt := range profileAlterStatements {
+		_ = db.Exec(stmt).Error
+	}
+
+	if err := db.Exec(profileIndexSQL).Error; err != nil {
+		return nil, fmt.Errorf("initialize profile indexes: %w", err)
+	}
 
 	w := &Worker{ //nolint:exhaustruct_v5
 		db:                db,
@@ -411,27 +453,36 @@ func Run(ctx context.Context, dbPath string, in io.Reader, out io.Writer, maxAtt
 			continue
 		}
 
-		if msg.Tokens != nil {
-			w.updateTokens(msg.Tokens)
-		}
-
-		switch msg.Type {
-		case "request-init":
-			if err := w.SendInitSnapshot(ctx); err != nil {
-				return err
-			}
-		case "flush":
-			if err := w.HandleFlush(ctx, msg); err != nil {
-				continue
-			}
-		case "drain-attachments":
-			w.drainAttachments()
+		if err := w.handleRequest(ctx, msg); err != nil {
+			return err
 		}
 	}
 
 	w.waitForAttachmentJobs()
 
 	return scanner.Err()
+}
+
+func (w *Worker) handleRequest(ctx context.Context, msg RequestMessage) error {
+	if profile := normalizeProfileEmail(msg.Profile); profile != "" {
+		w.profile = profile
+		msg.Profile = profile
+	}
+
+	if msg.Tokens != nil {
+		w.updateTokens(msg.Tokens)
+	}
+
+	switch msg.Type {
+	case "request-init":
+		return w.SendInitSnapshot(ctx)
+	case "flush":
+		_ = w.HandleFlush(ctx, msg)
+	case "drain-attachments":
+		w.drainAttachments()
+	}
+
+	return nil
 }
 
 func (w *Worker) SendInitSnapshot(ctx context.Context) error {
@@ -441,8 +492,10 @@ func (w *Worker) SendInitSnapshot(ctx context.Context) error {
 
 	w.dbMu.Lock()
 
+	profile := w.profile
+
 	authors := make([]InitAuthor, 0)
-	if err := w.db.WithContext(ctx).Raw("SELECT id, name FROM authors").Scan(&authors).Error; err != nil {
+	if err := w.db.WithContext(ctx).Raw("SELECT id, name FROM authors WHERE profile_email = ?", profile).Scan(&authors).Error; err != nil {
 		w.dbMu.Unlock()
 
 		return err
@@ -457,9 +510,10 @@ func (w *Worker) SendInitSnapshot(ctx context.Context) error {
 			c.team_name,
 			c.type,
 			unixepoch(c.last_sync) * 1000 AS last_sync_ms,
-			(SELECT MAX(m.id) FROM messages m WHERE m.channel_id = c.id) AS max_id
+			(SELECT MAX(m.id) FROM messages m WHERE m.channel_id = c.id AND m.profile_email = c.profile_email) AS max_id
 		FROM channels c
-	`).Scan(&channels).Error
+		WHERE c.profile_email = ?
+	`, profile).Scan(&channels).Error
 	if err != nil {
 		w.dbMu.Unlock()
 
@@ -471,7 +525,8 @@ func (w *Worker) SendInitSnapshot(ctx context.Context) error {
 	err = w.db.WithContext(ctx).Raw(`
 		SELECT message_id, COALESCE(filename, '') AS filename, COALESCE(checksum, '') AS checksum, COALESCE(extension, '') AS extension, COALESCE(size, 0) AS size
 		FROM message_attachments
-	`).Scan(&attachments).Error
+		WHERE profile_email = ?
+	`, profile).Scan(&attachments).Error
 
 	w.dbMu.Unlock()
 
@@ -481,6 +536,7 @@ func (w *Worker) SendInitSnapshot(ctx context.Context) error {
 
 	return w.writeJSON(InitResponse{
 		Type:              "init",
+		Profile:           profile,
 		MaxAttachmentSize: w.maxAttSize(),
 		Authors:           authors,
 		Channels:          channels,
@@ -494,12 +550,17 @@ func (w *Worker) HandleFlush(ctx context.Context, msg RequestMessage) error {
 		attTasks []recordAttachmentTasks
 	)
 
+	profile := normalizeProfileEmail(msg.Profile)
+	if profile == "" {
+		profile = w.profile
+	}
+
 	w.dbMu.Lock()
 
 	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var txErr error
 
-		updates, attTasks, txErr = w.applyFlushTx(tx, msg)
+		updates, attTasks, txErr = w.applyFlushTx(tx, profile, msg)
 
 		return txErr
 	})
@@ -514,12 +575,13 @@ func (w *Worker) HandleFlush(ctx context.Context, msg RequestMessage) error {
 	}
 
 	for _, item := range attTasks {
-		w.queueAttachmentTasks(item.messageID, item.tasks)
+		w.queueAttachmentTasks(item.profile, item.messageID, item.tasks)
 	}
 
 	if len(updates) > 0 && w.out != nil {
 		return w.writeJSON(GroupNamesResponse{
 			Type:    "group-names",
+			Profile: normalizeProfileEmail(msg.Profile),
 			Updates: updates,
 		})
 	}
@@ -527,39 +589,43 @@ func (w *Worker) HandleFlush(ctx context.Context, msg RequestMessage) error {
 	return nil
 }
 
-func (w *Worker) applyFlushTx(tx *gorm.DB, msg RequestMessage) ([]GroupNameUpdate, []recordAttachmentTasks, error) {
-	if err := w.flushAuthorsAndChannels(tx, msg.Authors, msg.Channels); err != nil {
+func (w *Worker) applyFlushTx(tx *gorm.DB, profile string, msg RequestMessage) ([]GroupNameUpdate, []recordAttachmentTasks, error) {
+	if err := prepareProfileTx(tx, profile); err != nil {
+		return nil, nil, err
+	}
+
+	if err := w.flushAuthorsAndChannels(tx, profile, msg.Authors, msg.Channels); err != nil {
 		return nil, nil, err
 	}
 
 	var attTasks []recordAttachmentTasks
 
 	for _, rec := range msg.Records {
-		tasks, err := w.flushRecord(tx, rec)
+		tasks, err := w.flushRecord(tx, profile, rec)
 		if err != nil {
 			return nil, nil, err
 		}
 
 		if len(tasks) > 0 {
-			attTasks = append(attTasks, recordAttachmentTasks{messageID: rec.ID, tasks: tasks})
+			attTasks = append(attTasks, recordAttachmentTasks{profile: profile, messageID: rec.ID, tasks: tasks})
 		}
 	}
 
 	for _, att := range msg.Attachments {
-		if err := w.flushAttachment(tx, att); err != nil {
+		if err := w.flushAttachment(tx, profile, att); err != nil {
 			return nil, nil, err
 		}
 	}
 
 	for _, ls := range msg.LastSyncs {
 		if ls.ChannelID != "" && ls.SyncTS > 0 {
-			if err := upsertLastSync(tx, ls.ChannelID, ls.SyncTS); err != nil {
+			if err := upsertLastSync(tx, profile, ls.ChannelID, ls.SyncTS); err != nil {
 				return nil, nil, err
 			}
 		}
 	}
 
-	updates, err := w.flushGroupNames(tx, msg.GroupNameRequests)
+	updates, err := w.flushGroupNames(tx, profile, msg.GroupNameRequests)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -567,13 +633,46 @@ func (w *Worker) applyFlushTx(tx *gorm.DB, msg RequestMessage) ([]GroupNameUpdat
 	return updates, attTasks, nil
 }
 
-func (w *Worker) flushAuthorsAndChannels(tx *gorm.DB, authors []AuthorPayload, channels []ChannelPayload) error {
+func prepareProfileTx(tx *gorm.DB, profile string) error {
+	if profile == "" {
+		return nil
+	}
+
+	if err := touchProfile(tx, profile); err != nil {
+		return err
+	}
+
+	return claimLegacyRows(tx, profile)
+}
+
+func touchProfile(tx *gorm.DB, profile string) error {
+	return tx.Exec(`
+		INSERT INTO profiles (email, last_seen) VALUES (?, CURRENT_TIMESTAMP)
+		ON CONFLICT(email) DO UPDATE SET last_seen = CURRENT_TIMESTAMP
+	`, profile).Error
+}
+
+// claimLegacyRows assigns rows written before profile support to the first
+// profile that syncs after the migration.
+func claimLegacyRows(tx *gorm.DB, profile string) error {
+	for _, table := range []string{
+		"authors", "channels", "messages", "message_reactions", "message_mentions", "message_attachments",
+	} {
+		if err := tx.Exec("UPDATE "+table+" SET profile_email = ? WHERE profile_email = ''", profile).Error; err != nil {
+			return err
+		}
+	}
+
+	return tx.Exec("DELETE FROM profiles WHERE email = ''").Error
+}
+
+func (w *Worker) flushAuthorsAndChannels(tx *gorm.DB, profile string, authors []AuthorPayload, channels []ChannelPayload) error {
 	for _, a := range authors {
 		if a.ID == "" {
 			continue
 		}
 
-		if err := upsertAuthor(tx, a.ID, a.Name); err != nil {
+		if err := upsertAuthor(tx, profile, a.ID, a.Name); err != nil {
 			return err
 		}
 	}
@@ -583,7 +682,7 @@ func (w *Worker) flushAuthorsAndChannels(tx *gorm.DB, authors []AuthorPayload, c
 			continue
 		}
 
-		if _, err := upsertChannel(tx, c.ID, c.Name, c.Type, c.TeamName); err != nil {
+		if _, err := upsertChannel(tx, profile, c.ID, c.Name, c.Type, c.TeamName); err != nil {
 			return err
 		}
 	}
@@ -591,36 +690,36 @@ func (w *Worker) flushAuthorsAndChannels(tx *gorm.DB, authors []AuthorPayload, c
 	return nil
 }
 
-func (w *Worker) flushRecord(tx *gorm.DB, rec RecordPayload) ([]AttachmentDescriptor, error) {
-	tasks := w.prepareRecord(tx, &rec)
+func (w *Worker) flushRecord(tx *gorm.DB, profile string, rec RecordPayload) ([]AttachmentDescriptor, error) {
+	tasks := w.prepareRecord(tx, profile, &rec)
 
 	if rec.ChannelID != nil && *rec.ChannelID != "" {
-		if _, err := upsertChannel(tx, *rec.ChannelID, rec.ChannelName, rec.ChannelType, rec.TeamName); err != nil {
+		if _, err := upsertChannel(tx, profile, *rec.ChannelID, rec.ChannelName, rec.ChannelType, rec.TeamName); err != nil {
 			return nil, err
 		}
 	}
 
 	if rec.AuthorID != nil && *rec.AuthorID != "" {
-		if err := upsertAuthor(tx, *rec.AuthorID, rec.AuthorName); err != nil {
+		if err := upsertAuthor(tx, profile, *rec.AuthorID, rec.AuthorName); err != nil {
 			return nil, err
 		}
 	}
 
-	if err := upsertMessage(tx, rec); err != nil {
+	if err := upsertMessage(tx, profile, rec); err != nil {
 		return nil, err
 	}
 
-	if err := replaceReactions(tx, rec.ID, rec.Reactions); err != nil {
+	if err := replaceReactions(tx, profile, rec.ID, rec.Reactions); err != nil {
 		return nil, err
 	}
 
-	if err := replaceMentions(tx, rec.ID, rec.Mentions); err != nil {
+	if err := replaceMentions(tx, profile, rec.ID, rec.Mentions); err != nil {
 		return nil, err
 	}
 
 	for _, att := range rec.Attachments {
 		att.MessageID = rec.ID
-		if err := w.flushAttachment(tx, att); err != nil {
+		if err := w.flushAttachment(tx, profile, att); err != nil {
 			return nil, err
 		}
 	}
@@ -628,7 +727,7 @@ func (w *Worker) flushRecord(tx *gorm.DB, rec RecordPayload) ([]AttachmentDescri
 	return tasks, nil
 }
 
-func (w *Worker) prepareRecord(tx *gorm.DB, rec *RecordPayload) []AttachmentDescriptor {
+func (w *Worker) prepareRecord(tx *gorm.DB, profile string, rec *RecordPayload) []AttachmentDescriptor {
 	if len(rec.Reactions) == 0 && rec.RawEmotions != nil {
 		rec.Reactions = ExtractChatSvcReactions(rec.RawEmotions)
 	}
@@ -641,17 +740,17 @@ func (w *Worker) prepareRecord(tx *gorm.DB, rec *RecordPayload) []AttachmentDesc
 		rec.Mentions = ExtractChatSvcMentions(rec.RawMentions)
 	}
 
-	resolveRecordContent(tx, rec)
+	resolveRecordContent(tx, profile, rec)
 
 	extracted := ExtractChatSvcAttachments(rec.RawContent, rec.RawFiles)
 
 	return mergeAttachmentDescriptors(append(extracted, rec.AttachmentTasks...))
 }
 
-func resolveRecordContent(tx *gorm.DB, rec *RecordPayload) {
+func resolveRecordContent(tx *gorm.DB, profile string, rec *RecordPayload) {
 	if rec.Content != "" {
 		if rec.Direction == directionEvent {
-			rec.Content = FormatEventContent(tx, rec.Content, rec.MessageType)
+			rec.Content = FormatEventContent(tx, profile, rec.Content, rec.MessageType)
 		}
 
 		return
@@ -666,7 +765,7 @@ func resolveRecordContent(tx *gorm.DB, rec *RecordPayload) {
 	var body string
 
 	if !isRichOrText || rec.Direction == directionEvent {
-		body = FormatEventContent(tx, rec.RawContent, rec.MessageType)
+		body = FormatEventContent(tx, profile, rec.RawContent, rec.MessageType)
 	} else {
 		body = HTMLToText(rec.RawContent)
 	}
@@ -682,12 +781,12 @@ func resolveRecordContent(tx *gorm.DB, rec *RecordPayload) {
 	}
 }
 
-func (w *Worker) queueAttachmentTasks(messageID int64, tasks []AttachmentDescriptor) {
+func (w *Worker) queueAttachmentTasks(profile string, messageID int64, tasks []AttachmentDescriptor) {
 	if messageID == 0 || len(tasks) == 0 {
 		return
 	}
 
-	if w.hasArchivedAttachments(messageID, len(tasks)) {
+	if w.hasArchivedAttachments(profile, messageID, len(tasks)) {
 		return
 	}
 
@@ -703,20 +802,20 @@ func (w *Worker) queueAttachmentTasks(messageID int64, tasks []AttachmentDescrip
 					att.Filename = desc.Filename
 				}
 
-				w.persistSavedAttachment(att)
+				w.persistSavedAttachment(profile, att)
 
 				continue
 			}
 		}
 
-		taskKey := fmt.Sprintf("%d:%s", messageID, desc.Key)
+		taskKey := fmt.Sprintf("%s:%d:%s", profile, messageID, desc.Key)
 		if _, loaded := w.inFlight.LoadOrStore(taskKey, struct{}{}); loaded {
 			continue
 		}
 
 		w.pendingJobs.Add(1)
 
-		w.jobCh <- attachmentJob{messageID: messageID, desc: desc}
+		w.jobCh <- attachmentJob{profile: profile, messageID: messageID, desc: desc}
 	}
 }
 
@@ -727,7 +826,7 @@ func (w *Worker) attachmentWorkerLoop(ctx context.Context) {
 }
 
 func (w *Worker) processAttachmentJob(ctx context.Context, job attachmentJob) {
-	taskKey := fmt.Sprintf("%d:%s", job.messageID, job.desc.Key)
+	taskKey := fmt.Sprintf("%s:%d:%s", job.profile, job.messageID, job.desc.Key)
 
 	defer func() {
 		w.inFlight.Delete(taskKey)
@@ -741,7 +840,7 @@ func (w *Worker) processAttachmentJob(ctx context.Context, job attachmentJob) {
 				att.Filename = job.desc.Filename
 			}
 
-			w.persistSavedAttachment(att)
+			w.persistSavedAttachment(job.profile, att)
 
 			return
 		}
@@ -749,14 +848,14 @@ func (w *Worker) processAttachmentJob(ctx context.Context, job attachmentJob) {
 
 	if att := w.resolveAndSaveAttachment(ctx, job.messageID, job.desc); att != nil {
 		w.attCache.Store(job.desc.Key, *att)
-		w.persistSavedAttachment(*att)
+		w.persistSavedAttachment(job.profile, *att)
 	}
 }
 
-func (w *Worker) persistSavedAttachment(att AttachmentPayload) {
+func (w *Worker) persistSavedAttachment(profile string, att AttachmentPayload) {
 	w.dbMu.Lock()
 
-	err := w.flushAttachment(w.db, att)
+	err := w.flushAttachment(w.db, profile, att)
 	if err == nil {
 		_ = w.db.Exec("PRAGMA wal_checkpoint(PASSIVE)").Error
 	}
@@ -766,6 +865,7 @@ func (w *Worker) persistSavedAttachment(att AttachmentPayload) {
 	if err == nil && w.out != nil {
 		if err := w.writeJSON(map[string]any{
 			msgKeyType: "attachment-saved",
+			"profile":  profile,
 			"attachment": InitAttachment{
 				MessageID: att.MessageID,
 				Filename:  att.Filename,
@@ -813,7 +913,7 @@ func (w *Worker) drainAttachments() {
 	}
 }
 
-func (w *Worker) flushAttachment(tx *gorm.DB, att AttachmentPayload) error {
+func (w *Worker) flushAttachment(tx *gorm.DB, profile string, att AttachmentPayload) error {
 	if att.MessageID == 0 {
 		return nil
 	}
@@ -846,25 +946,25 @@ func (w *Worker) flushAttachment(tx *gorm.DB, att AttachmentPayload) error {
 		size = w.attachmentFileSize(checksum, ext)
 	}
 
-	if err := upsertAttachment(tx, att.MessageID, att.Filename, checksum, ext, size); err != nil {
+	if err := upsertAttachment(tx, profile, att.MessageID, att.Filename, checksum, ext, size); err != nil {
 		return err
 	}
 
-	return tx.Exec("UPDATE messages SET recorded_at = CURRENT_TIMESTAMP WHERE id = ?", att.MessageID).Error
+	return tx.Exec("UPDATE messages SET recorded_at = CURRENT_TIMESTAMP WHERE id = ? AND profile_email = ?", att.MessageID, profile).Error
 }
 
-func (w *Worker) flushGroupNames(tx *gorm.DB, reqs []GroupNameRequest) ([]GroupNameUpdate, error) {
+func (w *Worker) flushGroupNames(tx *gorm.DB, profile string, reqs []GroupNameRequest) ([]GroupNameUpdate, error) {
 	var updates []GroupNameUpdate
 
 	for _, req := range reqs {
-		computed := computeGroupChatNameFromDB(tx, req.ChannelID, req.Me)
+		computed := computeGroupChatNameFromDB(tx, profile, req.ChannelID, req.Me)
 		if computed == "" {
 			continue
 		}
 
 		groupType := "group chat"
 
-		finalName, err := upsertChannel(tx, req.ChannelID, &computed, &groupType, nil)
+		finalName, err := upsertChannel(tx, profile, req.ChannelID, &computed, &groupType, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -939,9 +1039,9 @@ func (w *Worker) writeJSON(v any) error {
 	return err
 }
 
-func upsertAuthor(tx *gorm.DB, id string, name *string) error {
+func upsertAuthor(tx *gorm.DB, profile, id string, name *string) error {
 	return tx.Exec(`
-		INSERT INTO authors (id, name) VALUES (?, ?)
+		INSERT INTO authors (id, name, profile_email) VALUES (?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = CASE
 				WHEN excluded.name IS NULL OR excluded.name = '' OR excluded.name LIKE '8:%' THEN authors.name
@@ -949,7 +1049,7 @@ func upsertAuthor(tx *gorm.DB, id string, name *string) error {
 				WHEN authors.name LIKE '% %' AND excluded.name NOT LIKE '% %' THEN authors.name
 				ELSE excluded.name
 			END
-	`, id, normalizedAuthorName(name)).Error
+	`, id, normalizedAuthorName(name), profile).Error
 }
 
 // normalizedAuthorName decodes HTML entities that Teams returns in some author
@@ -964,11 +1064,11 @@ func normalizedAuthorName(name *string) *string {
 	return &cleaned
 }
 
-func upsertMessage(tx *gorm.DB, rec RecordPayload) error {
+func upsertMessage(tx *gorm.DB, profile string, rec RecordPayload) error {
 	return tx.Exec(`
 		INSERT INTO messages (
-			id, thread_id, channel_id, direction, author_id, content, reactions, timestamp
-		) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'))
+			id, thread_id, channel_id, direction, author_id, content, reactions, timestamp, profile_email
+		) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'), ?)
 		ON CONFLICT(id) DO UPDATE SET
 			thread_id = COALESCE(messages.thread_id, excluded.thread_id),
 			channel_id = CASE
@@ -986,26 +1086,26 @@ func upsertMessage(tx *gorm.DB, rec RecordPayload) error {
 				WHEN excluded.content != '' AND excluded.content IS NOT messages.content THEN CURRENT_TIMESTAMP
 				ELSE messages.recorded_at
 			END
-	`, rec.ID, rec.ThreadID, rec.ChannelID, rec.Direction, rec.AuthorID, rec.Content, rec.ReactionsSummary, rec.ID).Error
+	`, rec.ID, rec.ThreadID, rec.ChannelID, rec.Direction, rec.AuthorID, rec.Content, rec.ReactionsSummary, rec.ID, profile).Error
 }
 
-func replaceReactions(tx *gorm.DB, messageID int64, reactions []ReactionPayload) error {
+func replaceReactions(tx *gorm.DB, profile string, messageID int64, reactions []ReactionPayload) error {
 	if len(reactions) == 0 {
 		return nil
 	}
 
-	if err := tx.Exec("DELETE FROM message_reactions WHERE message_id = ?", messageID).Error; err != nil {
+	if err := tx.Exec("DELETE FROM message_reactions WHERE message_id = ? AND profile_email = ?", messageID, profile).Error; err != nil {
 		return err
 	}
 
 	for _, r := range reactions {
 		err := tx.Exec(`
-			INSERT INTO message_reactions (message_id, key, emoji, count)
-			VALUES (?, ?, ?, ?)
+			INSERT INTO message_reactions (message_id, key, emoji, count, profile_email)
+			VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT(message_id, key) DO UPDATE SET
 				emoji = COALESCE(excluded.emoji, message_reactions.emoji),
 				count = excluded.count
-		`, messageID, r.Key, r.Emoji, r.Count).Error
+		`, messageID, r.Key, r.Emoji, r.Count, profile).Error
 		if err != nil {
 			return err
 		}
@@ -1014,8 +1114,8 @@ func replaceReactions(tx *gorm.DB, messageID int64, reactions []ReactionPayload)
 	return nil
 }
 
-func replaceMentions(tx *gorm.DB, messageID int64, mentions []MentionPayload) error {
-	if err := tx.Exec("DELETE FROM message_mentions WHERE message_id = ?", messageID).Error; err != nil {
+func replaceMentions(tx *gorm.DB, profile string, messageID int64, mentions []MentionPayload) error {
+	if err := tx.Exec("DELETE FROM message_mentions WHERE message_id = ? AND profile_email = ?", messageID, profile).Error; err != nil {
 		return err
 	}
 
@@ -1024,11 +1124,11 @@ func replaceMentions(tx *gorm.DB, messageID int64, mentions []MentionPayload) er
 			continue
 		}
 
-		if err := upsertAuthor(tx, m.ID, m.Name); err != nil {
+		if err := upsertAuthor(tx, profile, m.ID, m.Name); err != nil {
 			return err
 		}
 
-		if err := tx.Exec("INSERT OR IGNORE INTO message_mentions (message_id, author_id) VALUES (?, ?)", messageID, m.ID).Error; err != nil {
+		if err := tx.Exec("INSERT OR IGNORE INTO message_mentions (message_id, author_id, profile_email) VALUES (?, ?, ?)", messageID, m.ID, profile).Error; err != nil {
 			return err
 		}
 	}
@@ -1056,10 +1156,10 @@ func (w *Worker) attachmentFileSize(checksum, rawExt string) int64 {
 	return info.Size()
 }
 
-func upsertAttachment(tx *gorm.DB, messageID int64, filename, checksum, ext string, size int64) error {
+func upsertAttachment(tx *gorm.DB, profile string, messageID int64, filename, checksum, ext string, size int64) error {
 	return tx.Exec(`
-		INSERT INTO message_attachments (message_id, filename, checksum, extension, size)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO message_attachments (message_id, filename, checksum, extension, size, profile_email)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id, checksum) DO UPDATE SET
 			filename = CASE
 				WHEN excluded.filename IS NOT NULL AND excluded.filename != '' AND (message_attachments.filename IS NULL OR message_attachments.filename = '' OR message_attachments.filename LIKE 'image.%')
@@ -1068,15 +1168,19 @@ func upsertAttachment(tx *gorm.DB, messageID int64, filename, checksum, ext stri
 			END,
 			extension = COALESCE(NULLIF(excluded.extension, ''), message_attachments.extension),
 			size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE message_attachments.size END
-	`, messageID, filename, checksum, ext, size).Error
+	`, messageID, filename, checksum, ext, size, profile).Error
 }
 
-func upsertLastSync(tx *gorm.DB, channelID string, syncTS int64) error {
+func upsertLastSync(tx *gorm.DB, profile, channelID string, syncTS int64) error {
 	return tx.Exec(`
 		UPDATE channels
 		SET last_sync = datetime(? / 1000, 'unixepoch')
-		WHERE id = ? AND (last_sync IS NULL OR unixepoch(last_sync) * 1000 < ?)
-	`, syncTS, channelID, syncTS).Error
+		WHERE id = ? AND profile_email = ? AND (last_sync IS NULL OR unixepoch(last_sync) * 1000 < ?)
+	`, syncTS, channelID, profile, syncTS).Error
+}
+
+func normalizeProfileEmail(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func cleanExt(raw string) string {

@@ -19,12 +19,14 @@ const (
 
 	KeyDB                = "db"
 	KeyChannel           = "channel"
+	KeyProfile           = "profile"
 	KeyMaxAttachmentSize = "max_attachment_size"
 )
 
 type Config struct {
 	DBPath            string
 	Channel           string
+	Profile           string
 	MaxAttachmentSize int64
 }
 
@@ -42,6 +44,7 @@ func BindCommonFlags(cmd *cobra.Command, cfgFile *string) {
 	pflags.StringVarP(cfgFile, "config", "C", "", "path to config file (default: ~/.config/teams-tui/config.yaml)")
 	pflags.StringP("db", "d", DefaultDBPath(), "path to teams.db")
 	pflags.StringP("channel", "c", "", "filter by channel name")
+	pflags.StringP("profile", "p", "", "filter by profile email")
 
 	if err := viper.BindPFlags(pflags); err != nil {
 		panic(err)
@@ -66,6 +69,7 @@ func BindWorkerFlags(cmd *cobra.Command, cfgFile *string) {
 func Load(explicitPath string) (Config, error) {
 	viper.SetDefault(KeyDB, DefaultDBPath())
 	viper.SetDefault(KeyChannel, "")
+	viper.SetDefault(KeyProfile, "")
 	viper.SetDefault(KeyMaxAttachmentSize, "20MB")
 
 	viper.SetEnvPrefix("TEAMS_TUI")
@@ -84,6 +88,7 @@ func Load(explicitPath string) (Config, error) {
 	return Config{
 		DBPath:            expandHome(viper.GetString(KeyDB)),
 		Channel:           viper.GetString(KeyChannel),
+		Profile:           strings.ToLower(strings.TrimSpace(viper.GetString(KeyProfile))),
 		MaxAttachmentSize: maxSize,
 	}, nil
 }

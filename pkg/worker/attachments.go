@@ -832,7 +832,7 @@ func (w *Worker) httpGetBlob(ctx context.Context, targetURL string, headers map[
 	}
 }
 
-func (w *Worker) hasArchivedAttachments(messageID int64, minCount int) bool {
+func (w *Worker) hasArchivedAttachments(profile string, messageID int64, minCount int) bool {
 	if minCount <= 0 {
 		return true
 	}
@@ -844,8 +844,8 @@ func (w *Worker) hasArchivedAttachments(messageID int64, minCount int) bool {
 	err := w.db.Raw(`
 		SELECT message_id, COALESCE(filename, '') AS filename, COALESCE(checksum, '') AS checksum, COALESCE(extension, '') AS extension
 		FROM message_attachments
-		WHERE message_id = ?
-	`, messageID).Scan(&rows).Error
+		WHERE message_id = ? AND profile_email = ?
+	`, messageID, profile).Scan(&rows).Error
 
 	w.dbMu.Unlock()
 

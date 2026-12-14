@@ -61,6 +61,7 @@ type (
 		unchanged  bool
 		channels   []archive.Channel
 		messages   []archive.Message
+		profiles   []archive.Profile
 		selected   int
 		channelID  string
 		err        error
@@ -69,6 +70,9 @@ type (
 
 type Model struct {
 	store           *archive.Store
+	profiles        []archive.Profile
+	profile         string
+	profileIndex    int
 	channels        []archive.Channel
 	messages        []archive.Message
 	selected        int
@@ -101,15 +105,20 @@ func New(store *archive.Store, channelFilter ...string) *Model {
 		query = channelFilter[0]
 	}
 
+	return NewWithProfile(store, query, "")
+}
+
+func NewWithProfile(store *archive.Store, channelFilter, profile string) *Model {
 	setArchiveDir(store.Dir())
 
 	m := &Model{ //nolint:exhaustruct_v5
 		store:        store,
-		channelQuery: query,
+		channelQuery: channelFilter,
 		messageLimit: defaultMessageLimit,
 		width:        100,
 		height:       30,
 	}
+	m.loadProfiles(profile)
 	m.refresh()
 
 	return m
@@ -120,6 +129,62 @@ func Run(store *archive.Store, channelFilter ...string) error {
 	_, err := p.Run()
 
 	return err
+}
+
+func RunWithProfile(store *archive.Store, channelFilter, profile string) error {
+	p := tea.NewProgram(NewWithProfile(store, channelFilter, profile), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	_, err := p.Run()
+
+	return err
+}
+
+func (m *Model) loadProfiles(requested string) {
+	profiles, err := m.store.Profiles(context.Background())
+	if err != nil {
+		return
+	}
+
+	m.profiles = profiles
+	m.profileIndex = 0
+
+	if len(profiles) == 0 {
+		m.profile = ""
+		return
+	}
+
+	target := strings.ToLower(strings.TrimSpace(requested))
+	if target == "" {
+		target = strings.ToLower(m.profile)
+	}
+
+	if target != "" {
+		for i, p := range profiles {
+			if strings.EqualFold(p.Email, target) {
+				m.profileIndex = i
+				m.profile = p.Email
+
+				return
+			}
+		}
+	}
+
+	m.profileIndex = 0
+	m.profile = profiles[0].Email
+}
+
+func (m *Model) cycleProfile() {
+	if len(m.profiles) <= 1 {
+		return
+	}
+
+	m.profileIndex = (m.profileIndex + 1) % len(m.profiles)
+	m.profile = m.profiles[m.profileIndex].Email
+	m.channelID = ""
+	m.selected = 0
+	m.scrollOffset = 0
+	m.messageLimit = defaultMessageLimit
+	m.lastChange = ""
+	m.refresh()
 }
 
 func (m *Model) Init() tea.Cmd {
@@ -340,6 +405,8 @@ func (m *Model) handleKey(key string) tea.Cmd {
 		m.searchMode = modeGlobal
 	case "o":
 		return m.triggerOpenAttachment()
+	case "p":
+		m.cycleProfile()
 	case "?":
 		m.showHelp = true
 	case "tab":
@@ -569,37 +636,44 @@ func (m *Model) refreshCmd() tea.Cmd {
 	limit := max(m.messageLimit, defaultMessageLimit)
 	curChannelID := m.channelID
 	curSelected := m.selected
+	profile := m.profile
 
 	return func() tea.Msg {
 		ctx := context.Background()
 
-		lastChange, err := store.LastChange(ctx)
+		profiles, err := store.Profiles(ctx)
 		if err != nil {
 			return refreshMsg{seq: seq, err: err} //nolint:exhaustruct_v5
+		}
+
+		lastChange, err := store.LastChange(ctx, profile)
+		if err != nil {
+			return refreshMsg{seq: seq, err: err, profiles: profiles} //nolint:exhaustruct_v5
 		}
 
 		if prevChange != "" && lastChange == prevChange {
-			return refreshMsg{seq: seq, unchanged: true} //nolint:exhaustruct_v5
+			return refreshMsg{seq: seq, unchanged: true, profiles: profiles} //nolint:exhaustruct_v5
 		}
 
-		channels, err := store.ChannelsFiltered(ctx, channelQuery, globalQuery)
+		channels, err := store.ChannelsFiltered(ctx, profile, channelQuery, globalQuery)
 		if err != nil {
-			return refreshMsg{seq: seq, err: err} //nolint:exhaustruct_v5
+			return refreshMsg{seq: seq, err: err, profiles: profiles} //nolint:exhaustruct_v5
 		}
 
 		if len(channels) == 0 {
-			return refreshMsg{seq: seq, lastChange: lastChange, channels: channels} //nolint:exhaustruct_v5
+			return refreshMsg{seq: seq, lastChange: lastChange, channels: channels, profiles: profiles} //nolint:exhaustruct_v5
 		}
 
 		selected, channelID := resolveSelection(channels, curChannelID, curSelected)
 
 		msgs, err := store.Messages(ctx, archive.Filter{ //nolint:exhaustruct_v5
+			Profile:   profile,
 			ChannelID: channelID,
 			Query:     msgFilter,
 			Limit:     limit,
 		})
 		if err != nil {
-			return refreshMsg{seq: seq, err: err} //nolint:exhaustruct_v5
+			return refreshMsg{seq: seq, err: err, profiles: profiles} //nolint:exhaustruct_v5
 		}
 
 		return refreshMsg{ //nolint:exhaustruct_v5
@@ -607,6 +681,7 @@ func (m *Model) refreshCmd() tea.Cmd {
 			lastChange: lastChange,
 			channels:   channels,
 			messages:   msgs,
+			profiles:   profiles,
 			selected:   selected,
 			channelID:  channelID,
 		}
@@ -630,6 +705,7 @@ func (m *Model) applyRefresh(msg refreshMsg) tea.Cmd {
 
 	m.err = nil
 	m.lastChange = msg.lastChange
+	m.profiles = msg.profiles
 	m.channels = msg.channels
 	m.messages = msg.messages
 	m.selected = msg.selected
@@ -672,6 +748,7 @@ func (m *Model) loadMessages() {
 	}
 
 	msgs, err := m.store.Messages(context.Background(), archive.Filter{ //nolint:exhaustruct_v5
+		Profile:   m.profile,
 		ChannelID: m.channelID,
 		Query:     m.activeMessageFilter(),
 		Limit:     max(m.messageLimit, defaultMessageLimit),
@@ -742,6 +819,7 @@ func (m *Model) renderHelpBox() string {
 		"  f (or /)        Search messages in current channel",
 		"  s               Search messages across all channels",
 		"  o               Open attachment (xdg-open)",
+		"  p               Switch profile (when several exist)",
 		"  esc             Clear active filter / unfocus messages",
 		"  ?               Toggle this help popup",
 		"  q, ctrl+c       Quit",
@@ -1030,7 +1108,16 @@ func (m *Model) renderChannels(width, height int) string {
 	}
 
 	header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(headerColor)).Render(truncate(title, width))
-	hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#6272a4")).Render("? for help")
+
+	hintText := "? for help"
+	if m.profile != "" {
+		hintText = m.profile
+		if len(m.profiles) > 1 {
+			hintText += " [p]"
+		}
+	}
+
+	hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#6272a4")).Render(truncate(hintText, width))
 	listHeight := max(height-2, 1)
 
 	lines := make([]string, 0, height)

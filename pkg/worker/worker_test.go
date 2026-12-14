@@ -10,8 +10,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"github.com/jovandeginste/teams-tui/pkg/archive"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+const (
+	testFlushType   = "flush"
+	testReceivedDir = "received"
 )
 
 func TestWorkerRunAndFlush(t *testing.T) {
@@ -69,7 +76,7 @@ func TestWorkerCachedAttachmentFlushDoesNotDeadlock(t *testing.T) {
 	rec := RecordPayload{ //nolint:exhaustruct_v5
 		ID:        1700000001000,
 		ChannelID: &chanID,
-		Direction: "received",
+		Direction: testReceivedDir,
 		Content:   "first with inline image",
 		AttachmentTasks: []AttachmentDescriptor{{ //nolint:exhaustruct_v5
 			Key:        "ams:shared-obj",
@@ -78,7 +85,7 @@ func TestWorkerCachedAttachmentFlushDoesNotDeadlock(t *testing.T) {
 			DataBase64: pngData,
 		}},
 	}
-	msg1 := RequestMessage{Type: "flush", Records: []RecordPayload{rec}} //nolint:exhaustruct_v5
+	msg1 := RequestMessage{Type: testFlushType, Records: []RecordPayload{rec}} //nolint:exhaustruct_v5
 	rec.ID = 1700000002000
 	msg2 := RequestMessage{Type: msg1.Type, Records: []RecordPayload{rec}} //nolint:exhaustruct_v5
 
@@ -130,7 +137,7 @@ func sampleFlushPayload() RequestMessage {
 	author2Name := "Bob Jones"
 
 	return RequestMessage{ //nolint:exhaustruct_v5
-		Type: "flush",
+		Type: testFlushType,
 		Authors: []AuthorPayload{
 			{ID: author1, Name: &author1Name},
 			{ID: author2, Name: &author2Name},
@@ -139,7 +146,7 @@ func sampleFlushPayload() RequestMessage {
 			ID:          1700000000000,
 			ChannelID:   &chanID,
 			ChannelType: &chanType,
-			Direction:   "received",
+			Direction:   testReceivedDir,
 			AuthorID:    &author1,
 			AuthorName:  &author1Name,
 			Content:     "Hi @Bob Jones",
@@ -167,10 +174,126 @@ func TestUpsertAuthorDecodesHTMLEntities(t *testing.T) {
 
 	name := "Nick &apos;s Heeren &amp; co"
 
-	require.NoError(t, upsertAuthor(w.db, "8:orgid:nick", &name))
+	require.NoError(t, upsertAuthor(w.db, "", "8:orgid:nick", &name))
 
 	var got string
 
 	require.NoError(t, w.db.Raw("SELECT name FROM authors WHERE id = ?", "8:orgid:nick").Scan(&got).Error)
 	require.Equal(t, "Nick 's Heeren & co", got)
+}
+
+//nolint:funlen
+func TestWorkerProfilesAreSeparated(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "teams.db")
+
+	w, err := New(context.Background(), dbPath, nil)
+	require.NoError(t, err)
+
+	profileA := "jo.vandeginste@kuleuven.be"
+	profileB := "jo@hockeyrotselaar.be"
+
+	chanA, chanB := "19:chan-a@thread.tacv2", "19:chan-b@thread.tacv2"
+	chanNameA, chanNameB := "KU Leuven", "Hockey"
+	chanType := "channel"
+	authorA, authorB := "8:orgid:11111111-1111-1111-1111-111111111111", "8:orgid:22222222-2222-2222-2222-222222222222"
+	authorName := "Jo"
+
+	require.NoError(t, w.HandleFlush(context.Background(), RequestMessage{ //nolint:exhaustruct_v5
+		Type:    testFlushType,
+		Profile: profileA,
+		Channels: []ChannelPayload{
+			{ID: chanA, Name: &chanNameA, Type: &chanType, TeamName: nil},
+		},
+		Records: []RecordPayload{{ //nolint:exhaustruct_v5
+			ID:          1700000000000,
+			ChannelID:   &chanA,
+			ChannelType: &chanType,
+			Direction:   testReceivedDir,
+			AuthorID:    &authorA,
+			AuthorName:  &authorName,
+			Content:     "ku leuven message",
+		}},
+	}))
+
+	require.NoError(t, w.HandleFlush(context.Background(), RequestMessage{ //nolint:exhaustruct_v5
+		Type:    testFlushType,
+		Profile: profileB,
+		Channels: []ChannelPayload{
+			{ID: chanB, Name: &chanNameB, Type: &chanType, TeamName: nil},
+		},
+		Records: []RecordPayload{{ //nolint:exhaustruct_v5
+			ID:          1700000060000,
+			ChannelID:   &chanB,
+			ChannelType: &chanType,
+			Direction:   testReceivedDir,
+			AuthorID:    &authorB,
+			AuthorName:  &authorName,
+			Content:     "hockey message",
+		}},
+	}))
+
+	store, err := archive.Open(dbPath)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	profiles, err := store.Profiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, profiles, 2)
+
+	msgsA, err := store.Messages(ctx, archive.Filter{Profile: profileA, Limit: 10}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+	require.Len(t, msgsA, 1)
+	require.Equal(t, "ku leuven message", msgsA[0].Content)
+
+	msgsB, err := store.Messages(ctx, archive.Filter{Profile: profileB, Limit: 10}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+	require.Len(t, msgsB, 1)
+	require.Equal(t, "hockey message", msgsB[0].Content)
+
+	channelsA, err := store.ChannelsFiltered(ctx, profileA, "", "")
+	require.NoError(t, err)
+	require.Len(t, channelsA, 1)
+	require.Equal(t, "KU Leuven", channelsA[0].Name)
+	require.Equal(t, int64(1), channelsA[0].Messages)
+
+	channelsB, err := store.ChannelsFiltered(ctx, profileB, "", "")
+	require.NoError(t, err)
+	require.Len(t, channelsB, 1)
+	require.Equal(t, "Hockey", channelsB[0].Name)
+}
+
+func TestWorkerClaimsLegacyRows(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "teams.db")
+
+	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(`
+		CREATE TABLE authors (id TEXT PRIMARY KEY, name TEXT);
+		CREATE TABLE channels (id TEXT PRIMARY KEY, name TEXT, team_name TEXT, type TEXT, last_sync TIMESTAMP);
+		CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id INTEGER, channel_id TEXT, direction TEXT, author_id TEXT, content TEXT, reactions TEXT, timestamp TIMESTAMP, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+		INSERT INTO channels (id, name, type) VALUES ('19:legacy@thread.tacv2', 'Legacy', 'channel');
+		INSERT INTO messages (id, channel_id, direction, content) VALUES (1700000000000, '19:legacy@thread.tacv2', 'received', 'old message');
+	`).Error)
+
+	rawDB, err := db.DB()
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	w, err := New(context.Background(), dbPath, nil)
+	require.NoError(t, err)
+
+	profile := "jo.vandeginste@kuleuven.be"
+	require.NoError(t, w.HandleFlush(context.Background(), RequestMessage{ //nolint:exhaustruct_v5
+		Type: testFlushType, Profile: profile,
+	}))
+
+	store, err := archive.Open(dbPath)
+	require.NoError(t, err)
+
+	msgs, err := store.Messages(context.Background(), archive.Filter{Profile: profile, Limit: 10}) //nolint:exhaustruct_v5
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Equal(t, "old message", msgs[0].Content)
 }

@@ -167,7 +167,7 @@ if (process.type === "browser") {
   }
 
   let dbWorker = null;
-  let lastInitMsg = null;
+  const lastInitMsgByProfile = new Map();
 
   function ensureDbWorker() {
     if (dbWorker && dbWorker.stdin && !dbWorker.stdin.destroyed) {
@@ -195,7 +195,7 @@ if (process.type === "browser") {
         }
         if (!msg) return;
         if (msg.type === "init") {
-          lastInitMsg = msg;
+          lastInitMsgByProfile.set(msg.profile || "", msg);
         }
         for (const wc of webContents.getAllWebContents()) {
           try {
@@ -230,14 +230,16 @@ if (process.type === "browser") {
   ipcMain.on("teams-logger-db", (event, payload) => {
     if (!payload || typeof payload !== "object") return;
     if (payload.type === "request-init") {
-      if (lastInitMsg) {
+      const profile = typeof payload.profile === "string" ? payload.profile : "";
+      const cached = lastInitMsgByProfile.get(profile);
+      if (cached) {
         try {
-          event.sender.send("teams-logger-db", lastInitMsg);
+          event.sender.send("teams-logger-db", cached);
         } catch {
           // ignore
         }
       } else {
-        sendToWorker({ type: "request-init" });
+        sendToWorker({ type: "request-init", profile });
       }
       return;
     }
@@ -300,6 +302,16 @@ let drainWaiter = null;
 let remainingWorkerAttachments = 0;
 let flushTimer = null;
 let dbBridgeInitialized = false;
+let requestedInitProfile = null;
+let initRetryTimer = null;
+
+const PROFILE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeProfileEmail(raw) {
+  if (typeof raw !== "string") return null;
+  const email = raw.trim().toLowerCase();
+  return PROFILE_EMAIL_RE.test(email) ? email : null;
+}
 
 function recordArchivedAttachmentInCache(att) {
   if (!att?.message_id || !att?.checksum) return;
@@ -317,6 +329,20 @@ function recordArchivedAttachmentInCache(att) {
   }
 }
 
+function requestInitForCurrentProfile() {
+  const profile = getCurrentProfileEmail();
+  if (!profile) return false;
+  if (requestedInitProfile === profile) return true;
+  requestedInitProfile = profile;
+  try {
+    ipcRenderer.send("teams-logger-db", { type: "request-init", profile });
+  } catch (err) {
+    requestedInitProfile = null;
+    console.warn("[message-logger] request-init failed:", err.message);
+  }
+  return true;
+}
+
 function initDbBridge() {
   if (dbBridgeInitialized) return;
   dbBridgeInitialized = true;
@@ -324,6 +350,8 @@ function initDbBridge() {
   ipcRenderer.on("teams-logger-db", (_event, msg) => {
     if (!msg) return;
     if (msg.type === "init") {
+      const currentProfile = getCurrentProfileEmail();
+      if (currentProfile && msg.profile && msg.profile !== currentProfile) return;
       if (Number(msg.max_attachment_size) > 0) {
         maxAttachmentSize = Number(msg.max_attachment_size);
       }
@@ -355,6 +383,8 @@ function initDbBridge() {
       seenStateByMid.clear();
       runIdle(() => syncAll());
     } else if (msg.type === "group-names") {
+      const currentProfile = getCurrentProfileEmail();
+      if (currentProfile && msg.profile && msg.profile !== currentProfile) return;
       for (const u of msg.updates || []) {
         const cur = channelCache.get(u.channelId);
         if (cur && u.name) {
@@ -362,6 +392,8 @@ function initDbBridge() {
         }
       }
     } else if (msg.type === "attachment-saved") {
+      const currentProfile = getCurrentProfileEmail();
+      if (currentProfile && msg.profile && msg.profile !== currentProfile) return;
       recordArchivedAttachmentInCache(msg.attachment);
     } else if (msg.type === "attachment-progress") {
       remainingWorkerAttachments = Number(msg.remaining) || 0;
@@ -375,10 +407,15 @@ function initDbBridge() {
     }
   });
 
-  try {
-    ipcRenderer.send("teams-logger-db", { type: "request-init" });
-  } catch (err) {
-    console.warn("[message-logger] request-init failed:", err.message);
+  if (!requestInitForCurrentProfile() && !initRetryTimer) {
+    initRetryTimer = setInterval(() => {
+      if (requestInitForCurrentProfile()) {
+        clearInterval(initRetryTimer);
+        initRetryTimer = null;
+        return;
+      }
+      void refreshProfileEmailFromGraph();
+    }, 1000);
   }
 }
 
@@ -404,8 +441,18 @@ function flushToDbWorker() {
   }
   initDbBridge();
 
+  const profile = getCurrentProfileEmail();
+  if (!profile) {
+    void refreshProfileEmailFromGraph();
+    scheduleDbFlush();
+    return;
+  }
+
+  requestInitForCurrentProfile();
+
   const payload = {
     type: "flush",
+    profile,
     tokens: pendingTokens,
     authors: [...pendingAuthors.values()],
     channels: [...pendingChannels.values()],
@@ -667,6 +714,90 @@ function getCurrentUser(extraChannelIds = []) {
     cachedCurrentUser = { id, name };
   }
   return { id, name };
+}
+
+let cachedProfileEmail = null;
+
+function extractProfileEmailFromAuthUser(authUser) {
+  if (!authUser || typeof authUser !== "object") return null;
+  const direct = [
+    authUser.email,
+    authUser.mail,
+    authUser.upn,
+    authUser.userPrincipalName,
+    authUser.userPrincipalname,
+    authUser.preferredUsername,
+    authUser.profile?.email,
+    authUser.profile?.mail,
+    authUser.profile?.upn,
+    authUser.profile?.userPrincipalName,
+    authUser.profile?.userPrincipalname,
+  ];
+  for (const candidate of direct) {
+    const email = normalizeProfileEmail(candidate);
+    if (email) return email;
+  }
+  for (const container of [authUser, authUser.profile, authUser.properties]) {
+    if (!container || typeof container !== "object") continue;
+    for (const value of Object.values(container)) {
+      if (typeof value !== "string") continue;
+      const email = normalizeProfileEmail(value);
+      if (email) return email;
+    }
+  }
+  return null;
+}
+
+function getCurrentProfileEmail() {
+  const coreServices =
+    globalThis.window?.teamsForLinuxReactHandler?._getTeams2CoreServices?.();
+  const email = extractProfileEmailFromAuthUser(
+    coreServices?.authenticationUser
+  );
+  if (email) {
+    cachedProfileEmail = email;
+    return email;
+  }
+  return cachedProfileEmail;
+}
+
+let profileEmailFetchInFlight = false;
+let profileEmailFetchAttemptedAt = 0;
+
+async function refreshProfileEmailFromGraph() {
+  if (cachedProfileEmail || profileEmailFetchInFlight) return cachedProfileEmail;
+  const now = Date.now();
+  if (now - profileEmailFetchAttemptedAt < 10000) return null;
+  profileEmailFetchAttemptedAt = now;
+
+  const handler = globalThis.window?.teamsForLinuxReactHandler;
+  if (!handler?.acquireToken) return null;
+  profileEmailFetchInFlight = true;
+  try {
+    const tok = await handler
+      .acquireToken("https://graph.microsoft.com")
+      .catch(() => null);
+    if (!tok?.token) return null;
+    const res = await fetch(
+      "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
+      { headers: { Authorization: `Bearer ${tok.token}` } }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const email =
+      normalizeProfileEmail(data?.mail) ||
+      normalizeProfileEmail(data?.userPrincipalName);
+    if (email) {
+      cachedProfileEmail = email;
+      requestInitForCurrentProfile();
+      scheduleDbFlush();
+    }
+    return email;
+  } catch {
+    return null;
+  } finally {
+    profileEmailFetchInFlight = false;
+  }
 }
 
 function resolvePersonName(rawId, fallback = null) {

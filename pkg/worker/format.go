@@ -293,20 +293,20 @@ func replaceImgOrEmojiTag(tag string) string {
 	return ""
 }
 
-func FormatEventContent(tx *gorm.DB, rawContent, msgType string) string {
+func FormatEventContent(tx *gorm.DB, profile, rawContent, msgType string) string {
 	text := strings.TrimSpace(rawContent)
 	if text == "" {
 		return ""
 	}
 
 	if strings.HasPrefix(text, "<") {
-		if formatted, ok := formatXMLEvent(tx, text); ok {
+		if formatted, ok := formatXMLEvent(tx, profile, text); ok {
 			return formatted
 		}
 	}
 
 	if strings.HasPrefix(text, "{") {
-		if formatted, ok := formatJSONEvent(tx, text); ok {
+		if formatted, ok := formatJSONEvent(tx, profile, text); ok {
 			return formatted
 		}
 	}
@@ -320,7 +320,7 @@ func FormatEventContent(tx *gorm.DB, rawContent, msgType string) string {
 	}
 
 	if strings.Contains(text, "callEnded") || callLegacyPrefixRe.MatchString(text) {
-		if formatted, ok := formatLegacyCallOrMemberEvent(tx, text); ok {
+		if formatted, ok := formatLegacyCallOrMemberEvent(tx, profile, text); ok {
 			return formatted
 		}
 	}
@@ -332,7 +332,7 @@ func FormatEventContent(tx *gorm.DB, rawContent, msgType string) string {
 	return text
 }
 
-func formatXMLEvent(tx *gorm.DB, text string) (string, bool) {
+func formatXMLEvent(tx *gorm.DB, profile, text string) (string, bool) {
 	if callStartedXMLRe.MatchString(text) {
 		if m := organizerXMLRe.FindStringSubmatch(text); len(m) > 1 {
 			if org := strings.TrimSpace(m[1]); org != "" {
@@ -344,23 +344,23 @@ func formatXMLEvent(tx *gorm.DB, text string) (string, bool) {
 	}
 
 	if callEndedXMLRe.MatchString(text) {
-		return formatXMLCallEnded(tx, text), true
+		return formatXMLCallEnded(tx, profile, text), true
 	}
 
 	if memberUpdateXMLRe.MatchString(text) {
-		if res := formatXMLMemberUpdate(tx, text); res != "" {
+		if res := formatXMLMemberUpdate(tx, profile, text); res != "" {
 			return res, true
 		}
 	}
 
 	if topicUpdateXMLRe.MatchString(text) {
-		return formatXMLTopicUpdate(tx, text), true
+		return formatXMLTopicUpdate(tx, profile, text), true
 	}
 
 	return "", false
 }
 
-func formatXMLCallEnded(tx *gorm.DB, text string) string {
+func formatXMLCallEnded(tx *gorm.DB, profile, text string) string {
 	var parts []string
 
 	seen := make(map[string]bool)
@@ -373,12 +373,12 @@ func formatXMLCallEnded(tx *gorm.DB, text string) string {
 
 		normID := normalizeAuthorID(rawID)
 		if tx != nil && normID != "" && disp != "" && !strings.HasPrefix(normID, "28:") && !strings.HasPrefix(normID, "4:") {
-			if err := upsertAuthor(tx, normID, &disp); err != nil {
+			if err := upsertAuthor(tx, profile, normID, &disp); err != nil {
 				continue
 			}
 		}
 
-		name := resolvePersonName(tx, rawID, disp)
+		name := resolvePersonName(tx, profile, rawID, disp)
 		if name == "" || name == personBot || name == personApp || seen[name] {
 			continue
 		}
@@ -399,7 +399,7 @@ func formatXMLCallEnded(tx *gorm.DB, text string) string {
 	return "Call ended"
 }
 
-func formatXMLMemberUpdate(tx *gorm.DB, text string) string {
+func formatXMLMemberUpdate(tx *gorm.DB, profile, text string) string {
 	isDelete := deleteMemberXMLRe.MatchString(text)
 	action := "added"
 
@@ -409,12 +409,12 @@ func formatXMLMemberUpdate(tx *gorm.DB, text string) string {
 		action = "updated role for"
 	}
 
-	initiator := resolvePersonName(tx, firstSubmatch(initiatorXMLRe, text), "")
+	initiator := resolvePersonName(tx, profile, firstSubmatch(initiatorXMLRe, text), "")
 
 	var allTargets, targets []string
 
 	for _, tm := range targetXMLRe.FindAllStringSubmatch(text, -1) {
-		name := resolvePersonName(tx, strings.TrimSpace(tm[1]), "")
+		name := resolvePersonName(tx, profile, strings.TrimSpace(tm[1]), "")
 		if name == "" {
 			continue
 		}
@@ -447,8 +447,8 @@ func formatXMLMemberUpdate(tx *gorm.DB, text string) string {
 	return ""
 }
 
-func formatXMLTopicUpdate(tx *gorm.DB, text string) string {
-	initiator := resolvePersonName(tx, firstSubmatch(initiatorXMLRe, text), "")
+func formatXMLTopicUpdate(tx *gorm.DB, profile, text string) string {
+	initiator := resolvePersonName(tx, profile, firstSubmatch(initiatorXMLRe, text), "")
 	val := HTMLToText(firstSubmatch(valueXMLRe, text))
 
 	if initiator != "" {
@@ -458,7 +458,7 @@ func formatXMLTopicUpdate(tx *gorm.DB, text string) string {
 	return fmt.Sprintf(`Topic changed to "%s"`, val)
 }
 
-func formatJSONEvent(tx *gorm.DB, text string) (string, bool) {
+func formatJSONEvent(tx *gorm.DB, profile, text string) (string, bool) {
 	var obj struct {
 		Initiator string  `json:"initiator"`
 		User      string  `json:"user"`
@@ -475,12 +475,12 @@ func formatJSONEvent(tx *gorm.DB, text string) (string, bool) {
 	}
 
 	if len(obj.Members) > 0 {
-		initiator := resolvePersonName(tx, obj.Initiator, "")
+		initiator := resolvePersonName(tx, profile, obj.Initiator, "")
 
 		var members []string
 
 		for _, m := range obj.Members {
-			name := resolvePersonName(tx, m.ID, strings.TrimSpace(m.FriendlyName))
+			name := resolvePersonName(tx, profile, m.ID, strings.TrimSpace(m.FriendlyName))
 			if name != "" && name != initiator {
 				members = append(members, name)
 			}
@@ -496,7 +496,7 @@ func formatJSONEvent(tx *gorm.DB, text string) (string, bool) {
 	}
 
 	if obj.Topic != nil {
-		user := resolvePersonName(tx, obj.User, "")
+		user := resolvePersonName(tx, profile, obj.User, "")
 		if user != "" {
 			return fmt.Sprintf(`%s changed topic to "%s"`, user, *obj.Topic), true
 		}
@@ -505,14 +505,14 @@ func formatJSONEvent(tx *gorm.DB, text string) (string, bool) {
 	}
 
 	if obj.NewValue != nil {
-		return formatJSONNewValueEvent(tx, obj.User, fmt.Sprint(obj.NewValue)), true
+		return formatJSONNewValueEvent(tx, profile, obj.User, fmt.Sprint(obj.NewValue)), true
 	}
 
 	return "", false
 }
 
-func formatJSONNewValueEvent(tx *gorm.DB, rawUser, rawSummary string) string {
-	user := resolvePersonName(tx, rawUser, "")
+func formatJSONNewValueEvent(tx *gorm.DB, profile, rawUser, rawSummary string) string {
+	user := resolvePersonName(tx, profile, rawUser, "")
 	summary := strings.TrimSpace(rawSummary)
 
 	if names := parseJSONChannelNames(summary); len(names) > 0 {
@@ -555,8 +555,8 @@ func parseJSONChannelNames(summary string) []string {
 	return names
 }
 
-func formatLegacyCallOrMemberEvent(tx *gorm.DB, text string) (string, bool) {
-	if res, ok := formatLegacyMemberEvent(tx, text); ok {
+func formatLegacyCallOrMemberEvent(tx *gorm.DB, profile, text string) (string, bool) {
+	if res, ok := formatLegacyMemberEvent(tx, profile, text); ok {
 		return res, true
 	}
 
@@ -572,7 +572,7 @@ func formatLegacyCallOrMemberEvent(tx *gorm.DB, text string) (string, bool) {
 
 		inlineName := strings.TrimSpace(m[2])
 		dur := parseSeconds(m[3])
-		name := resolvePersonName(tx, rawID, inlineName)
+		name := resolvePersonName(tx, profile, rawID, inlineName)
 
 		if name == "" || seen[name] {
 			continue
@@ -598,7 +598,7 @@ func formatLegacyCallOrMemberEvent(tx *gorm.DB, text string) (string, bool) {
 	return "", false
 }
 
-func formatLegacyMemberEvent(tx *gorm.DB, text string) (string, bool) {
+func formatLegacyMemberEvent(tx *gorm.DB, profile, text string) (string, bool) {
 	withoutTS := thirteenDigitsRe.ReplaceAllString(text, " ")
 	idMatches := mriTokenRe.FindAllString(withoutTS, -1)
 
@@ -611,12 +611,12 @@ func formatLegacyMemberEvent(tx *gorm.DB, text string) (string, bool) {
 		initiatorRaw = idMatches[0]
 	}
 
-	initiator := resolvePersonName(tx, initiatorRaw, "")
+	initiator := resolvePersonName(tx, profile, initiatorRaw, "")
 
 	var targets []string
 
 	for _, raw := range idMatches {
-		name := resolvePersonName(tx, raw, "")
+		name := resolvePersonName(tx, profile, raw, "")
 		if name != "" && name != initiator && !slices.Contains(targets, name) {
 			targets = append(targets, name)
 		}

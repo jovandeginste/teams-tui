@@ -11,6 +11,7 @@ Microsoft Teams history is slow to search and browse inside the Electron client.
 - **Automatic & On-Demand Archive Logger (`message-logger.js`)**:
   - Captures live messages, reactions, mentions, attachments, and call/membership events from the Teams DOM and WebSocket/fetch traffic.
   - Archives images and file attachments by SHA-256 checksum under `~/.local/share/teams-archive/attachments/ab/cd/ef/<checksum>.<ext>` and links them in the `message_attachments` table (`message_id`, `filename`, `checksum`, `extension`).
+  - Detects the active Teams account's e-mail address (from the Teams auth user, with a Microsoft Graph `/me` fallback) and tags every record with that profile.
   - Runs SQLite writes in a dedicated Node worker process (`--db-worker`) in WAL mode so the Teams UI never blocks.
   - Adds an **Archive Sync** application menu (`Sync Current Channel`, `Re-sync`, `Full Sync`, `Pause / Resume`, `Cancel`) and a right-click `Sync channel archive` context menu item inside `teams-for-linux`.
 - **IRC-style TUI (`teams-tui`)**:
@@ -18,9 +19,11 @@ Microsoft Teams history is slow to search and browse inside the Electron client.
   - Deterministic per-author, per-channel, and per-thread colors derived from the first 6 hex characters of the MD5 hash (`#rrggbb`).
   - Visual thread gutters (`•` for single-line standalone thread messages, `┌` / `├` / `│` / `└` for multi-line and multi-message threads), quoted reply blocks (`│ `), fenced code blocks (`▎ ` with `[lang]` header), inline code spans, and highlighted `@mentions`.
   - Channel name filtering (`c`), in-channel message search (`f`), and global message search across all channels (`s`).
+  - Multiple Teams profiles are kept separate in one archive; press `p` to cycle profiles or pass `--profile <email>` to select one.
 - **CLI Subcommands (`messages` and `stats`)**:
   - `teams-tui messages`: Exports archived messages for a date range (defaulting to today) as a formatted terminal table or JSON.
   - `teams-tui stats`: Ranks top channels by total messages or messages sent by you, with optional channel name and type filters.
+  - `--profile <email>` (or `TEAMS_TUI_PROFILE`) limits all queries to a single profile; without it all profiles are shown in the CLI (the TUI starts with the most recently seen profile).
 
 ## How We Implemented This
 
@@ -31,7 +34,7 @@ The repository contains both the `teams-for-linux` injection script and the Go C
   - **Electron main process (`process.type === "browser"`)**: Wraps `appMenu.orig.js` to add the `Archive Sync` menu, registers the `teams-logger-db` IPC channel, and supervises the background DB worker.
   - **Database worker (`cmd/teams-worker` + `pkg/worker`)**: Standalone Go binary (`CGO_ENABLED=0`, `glebarez/sqlite` in WAL mode) spawned by `message-logger.js` over `stdin`/`stdout` NDJSON to persist batches and `0400` attachment files into `~/.local/share/teams-archive/`.
 - `cmd/teams-tui/main.go`: Cobra CLI entrypoint launching the interactive TUI by default, plus the `messages` and `stats` subcommands.
-- `pkg/archive/archive.go`: Read-only immutable SQLite store (`gorm.io/gorm` + `github.com/glebarez/sqlite`, `CGO_ENABLED=0`), change token queries (`LastChange`), filters, and `table`/`json` output writers (`github.com/aquasecurity/table`).
+- `pkg/archive/archive.go`: Read-only immutable SQLite store (`gorm.io/gorm` + `github.com/glebarez/sqlite`, `CGO_ENABLED=0`), change token queries (`LastChange`), profile discovery/filtering, and `table`/`json` output writers (`github.com/aquasecurity/table`).
 - `pkg/tui/tui.go`: Interactive terminal UI built with `github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/lipgloss`, and `github.com/charmbracelet/x/ansi`.
 
 ## How to Enable the Logger in `teams-for-linux`

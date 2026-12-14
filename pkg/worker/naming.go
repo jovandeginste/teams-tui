@@ -30,7 +30,7 @@ type namingMessageRow struct {
 	Content    string `gorm:"column:content"`
 }
 
-func upsertChannel(tx *gorm.DB, channelID string, rawName, channelType, rawTeamName *string) (string, error) {
+func upsertChannel(tx *gorm.DB, profile, channelID string, rawName, channelType, rawTeamName *string) (string, error) {
 	name := normalizeChannelNamePtr(rawName)
 	teamName := normalizeChannelNamePtr(rawTeamName)
 	chType := derefString(channelType)
@@ -38,7 +38,7 @@ func upsertChannel(tx *gorm.DB, channelID string, rawName, channelType, rawTeamN
 	if channelID != "" {
 		var existing channelInfoRow
 
-		err := tx.Raw("SELECT COALESCE(name, '') AS name, COALESCE(team_name, '') AS team_name, COALESCE(type, '') AS type FROM channels WHERE id = ?", channelID).Scan(&existing).Error
+		err := tx.Raw("SELECT COALESCE(name, '') AS name, COALESCE(team_name, '') AS team_name, COALESCE(type, '') AS type FROM channels WHERE id = ? AND profile_email = ?", channelID, profile).Scan(&existing).Error
 		if err == nil {
 			existingName := normalizeChannelName(existing.Name)
 			if (chType == "group chat" || strings.HasSuffix(channelID, "@thread.v2")) && shouldKeepExistingGroupChannelName(existingName, name) {
@@ -50,12 +50,12 @@ func upsertChannel(tx *gorm.DB, channelID string, rawName, channelType, rawTeamN
 	}
 
 	err := tx.Exec(`
-		INSERT INTO channels (id, name, team_name, type) VALUES (?, ?, ?, ?)
+		INSERT INTO channels (id, name, team_name, type, profile_email) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = COALESCE(excluded.name, channels.name),
 			team_name = COALESCE(excluded.team_name, channels.team_name),
 			type = COALESCE(excluded.type, channels.type)
-	`, channelID, nullIfEmpty(name), nullIfEmpty(teamName), nullIfEmpty(chType)).Error
+	`, channelID, nullIfEmpty(name), nullIfEmpty(teamName), nullIfEmpty(chType), profile).Error
 
 	return name, err
 }
@@ -156,7 +156,7 @@ func normalizeAuthorID(raw string) string {
 	return id
 }
 
-func resolvePersonName(tx *gorm.DB, rawID, fallback string) string {
+func resolvePersonName(tx *gorm.DB, profile, rawID, fallback string) string {
 	id := normalizeAuthorID(rawID)
 	if id == "" {
 		return fallback
@@ -180,7 +180,7 @@ func resolvePersonName(tx *gorm.DB, rawID, fallback string) string {
 
 	var name string
 
-	if err := tx.Raw("SELECT COALESCE(name, '') FROM authors WHERE id = ?", id).Scan(&name).Error; err == nil && name != "" {
+	if err := tx.Raw("SELECT COALESCE(name, '') FROM authors WHERE id = ? AND profile_email = ?", id, profile).Scan(&name).Error; err == nil && name != "" {
 		return name
 	}
 
@@ -193,6 +193,7 @@ func resolvePersonName(tx *gorm.DB, rawID, fallback string) string {
 
 type participantTracker struct {
 	tx      *gorm.DB
+	profile string
 	myID    string
 	myName  string
 	order   []string
@@ -201,9 +202,10 @@ type participantTracker struct {
 	removed map[string]bool
 }
 
-func newParticipantTracker(tx *gorm.DB, me *UserInfo) *participantTracker {
+func newParticipantTracker(tx *gorm.DB, profile string, me *UserInfo) *participantTracker {
 	t := &participantTracker{ //nolint:exhaustruct_v5
 		tx:      tx,
+		profile: profile,
 		active:  make(map[string]bool),
 		all:     make(map[string]bool),
 		removed: make(map[string]bool),
@@ -220,7 +222,7 @@ func newParticipantTracker(tx *gorm.DB, me *UserInfo) *participantTracker {
 func (t *participantTracker) add(raw string, force bool) {
 	name := strings.TrimSpace(raw)
 	if strings.HasPrefix(name, "8:") {
-		name = resolvePersonName(t.tx, name, "")
+		name = resolvePersonName(t.tx, t.profile, name, "")
 	}
 
 	if isIgnoredParticipant(name, t.myName) {
@@ -244,7 +246,7 @@ func (t *participantTracker) add(raw string, force bool) {
 func (t *participantTracker) remove(raw string) {
 	name := strings.TrimSpace(raw)
 	if strings.HasPrefix(name, "8:") {
-		name = resolvePersonName(t.tx, name, "")
+		name = resolvePersonName(t.tx, t.profile, name, "")
 	}
 
 	if name == "" {
@@ -282,7 +284,7 @@ func isIgnoredParticipant(name, myName string) bool {
 		strings.HasPrefix(name, "R.ICTS.")
 }
 
-func computeGroupChatNameFromDB(tx *gorm.DB, channelID string, me *UserInfo) string {
+func computeGroupChatNameFromDB(tx *gorm.DB, profile, channelID string, me *UserInfo) string {
 	if !isCanonicalChannelID(channelID) {
 		return ""
 	}
@@ -292,15 +294,15 @@ func computeGroupChatNameFromDB(tx *gorm.DB, channelID string, me *UserInfo) str
 	err := tx.Raw(`
 		SELECT m.id, COALESCE(m.direction, '') AS direction, COALESCE(m.author_id, '') AS author_id, COALESCE(a.name, '') AS author_name, COALESCE(m.content, '') AS content
 		FROM messages m
-		LEFT JOIN authors a ON a.id = m.author_id
-		WHERE m.channel_id = ?
+		LEFT JOIN authors a ON a.id = m.author_id AND a.profile_email = m.profile_email
+		WHERE m.channel_id = ? AND m.profile_email = ?
 		ORDER BY m.id ASC
-	`, channelID).Scan(&rows).Error
+	`, channelID, profile).Scan(&rows).Error
 	if err != nil || len(rows) == 0 {
 		return ""
 	}
 
-	tracker := newParticipantTracker(tx, me)
+	tracker := newParticipantTracker(tx, profile, me)
 
 	for _, r := range rows {
 		tracker.processRow(r)
@@ -316,7 +318,7 @@ func (t *participantTracker) processRow(r namingMessageRow) {
 		if r.AuthorID != "" && (t.myID == "" || r.AuthorID != t.myID) {
 			author := r.AuthorName
 			if author == "" {
-				author = resolvePersonName(t.tx, r.AuthorID, "")
+				author = resolvePersonName(t.tx, t.profile, r.AuthorID, "")
 			}
 
 			t.add(author, false)
@@ -346,7 +348,7 @@ func (t *participantTracker) chosenNames() []string {
 
 func applyEventRowToTracker(t *participantTracker, r namingMessageRow) {
 	text := strings.TrimSpace(r.Content)
-	evMentions := selectEventMentions(t.tx, r.ID, t.myName)
+	evMentions := selectEventMentions(t.tx, t.profile, r.ID, t.myName)
 
 	switch {
 	case strings.Contains(text, " removed ") || strings.Contains(text, " verwijderd"):
@@ -422,15 +424,15 @@ func applyOrgIDEvent(t *participantTracker, text string) {
 	}
 }
 
-func selectEventMentions(tx *gorm.DB, messageID int64, myName string) []string {
+func selectEventMentions(tx *gorm.DB, profile string, messageID int64, myName string) []string {
 	var names []string
 
 	_ = tx.Raw(`
 		SELECT COALESCE(a.name, '')
 		FROM message_mentions mm
-		JOIN authors a ON a.id = mm.author_id
-		WHERE mm.message_id = ?
-	`, messageID).Scan(&names).Error
+		JOIN authors a ON a.id = mm.author_id AND a.profile_email = mm.profile_email
+		WHERE mm.message_id = ? AND mm.profile_email = ?
+	`, messageID, profile).Scan(&names).Error
 
 	var out []string
 

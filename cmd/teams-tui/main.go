@@ -34,7 +34,7 @@ func main() {
 				return err
 			}
 
-			return tui.Run(store, cfg.Channel)
+			return tui.RunWithProfile(store, cfg.Channel, cfg.Profile)
 		},
 	}
 
@@ -59,6 +59,7 @@ func newStatsCmd(cfg *config.Config) *cobra.Command {
 		Short: "Show top channels by total messages or messages sent by you",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			filter.Channel = cfg.Channel
+			filter.Profile = cfg.Profile
 
 			store, err := archive.Open(cfg.DBPath)
 			if err != nil {
@@ -99,6 +100,7 @@ func newMessagesCmd(cfg *config.Config) *cobra.Command {
 			var err error
 
 			filter.Channel = cfg.Channel
+			filter.Profile = cfg.Profile
 
 			if filter.From, err = archive.ParseDate(from, false); err != nil {
 				return err
